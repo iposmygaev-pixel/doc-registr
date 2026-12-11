@@ -1,0 +1,58 @@
+# Разработка
+
+## Окружение
+
+```bash
+python -m venv .venv
+.venv\Scripts\activate          # Windows
+# source .venv/bin/activate     # Linux/macOS
+pip install -r requirements-dev.txt
+```
+
+## Запуск
+
+```bash
+python run.py
+# или
+pip install -e . && python -m docreg
+```
+
+Чтобы не трогать рабочую базу, укажите отдельную папку данных:
+
+```bash
+set DOCREG_DATA=C:\temp\docreg-test   # Windows
+python run.py
+```
+
+## Тесты
+
+```bash
+pytest
+```
+
+- `tests/test_status.py`: расчёт статусов и сроков, включая граничные дни.
+- `tests/test_storage.py`: база, отмена, файлы, свои поля, резервная копия.
+
+Тесты не требуют дисплея: интерфейс в них не открывается.
+
+## Сборка .exe
+
+**Автоматически.** После каждого push в `main` workflow `.github/workflows/build.yml`:
+1. прогоняет тесты на Ubuntu;
+2. собирает `DocRegistry.exe` на Windows (PyInstaller, `--onefile --windowed`);
+3. сохраняет артефакт и публикует `DocRegistry.zip` в Releases с тегом `build-<номер>`.
+
+Сборку можно запустить вручную: Actions → «Тесты и сборка .exe» → Run workflow.
+
+**Локально на Windows:** запустите `build.bat`. Готовый файл появится в `dist\DocRegistry.exe`.
+
+## Версия
+
+Номер версии хранится в `src/docreg/__init__.py` (`__version__`) и показывается в заголовке окна. При изменениях обновляйте `CHANGELOG.md`.
+
+## Правила
+
+- Логика без интерфейса (`status.py`, `storage.py`) не импортирует Qt.
+- Новая логика сопровождается тестом.
+- Тексты интерфейса и документация на русском.
+- Схему базы меняйте только с миграцией: `CREATE TABLE IF NOT EXISTS` и `ALTER TABLE ... ADD COLUMN` с проверкой наличия столбца. Пользовательские данные терять нельзя.

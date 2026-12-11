@@ -1,0 +1,56 @@
+name: Тесты и сборка .exe
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Зависимости
+        run: pip install -r requirements-dev.txt
+      - name: Тесты
+        run: pytest -q
+
+  build:
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Зависимости
+        run: pip install -r requirements-dev.txt
+      - name: Сборка DocRegistry.exe
+        run: pyinstaller --noconfirm --onefile --windowed --name DocRegistry --paths src run.py
+      - name: Архив
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force release | Out-Null
+          Copy-Item dist\DocRegistry.exe release\
+          Copy-Item docs\user-guide.md release\Инструкция.md
+          Compress-Archive -Path release\* -DestinationPath DocRegistry.zip -Force
+      - name: Артефакт сборки
+        uses: actions/upload-artifact@v4
+        with:
+          name: DocRegistry
+          path: release/
+      - name: Публикация в Releases
+        if: github.event_name != 'pull_request'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Реестр документов, сборка ${{ github.run_number }}
+          files: DocRegistry.zip
+          make_latest: true

@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+
+# Сборка
+build/
+dist/
+release/
+*.spec
+*.zip
+
+# Данные программы (база и файлы пользователя)
+data/
+
+# Редакторы и ОС
+.idea/
+.vscode/
+Thumbs.db
+.DS_Store
