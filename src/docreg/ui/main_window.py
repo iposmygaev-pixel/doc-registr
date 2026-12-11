@@ -5,7 +5,7 @@ from PySide6.QtCore import QSortFilterProxyModel, Qt, QTimer
 from PySide6.QtGui import QAction, QBrush, QColor, QKeySequence, QStandardItemModel
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QComboBox, QFileDialog, QInputDialog, QLabel, QLineEdit,
-    QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox, QSplitter,
+    QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox, QSizePolicy, QSplitter,
     QTableView, QToolBar, QVBoxLayout, QWidget,
 )
 
@@ -55,6 +55,11 @@ class MainWindow(QMainWindow):
             self.status_cb.addItem(s, s)
         self.status_cb.currentIndexChanged.connect(self.refresh)
         tb.addWidget(self.status_cb)
+        spacer = QWidget()
+        spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        tb.addWidget(spacer)
+        tb.addAction(self.act_export)
+        tb.addAction(self.act_import)
 
         # слева — список видов документов, справа — таблица
         self.nav = QListWidget()
@@ -120,13 +125,16 @@ class MainWindow(QMainWindow):
                                      "Открыть карточку выбранного документа")
         self.act_delete = self._action("Удалить", self.delete_doc, None,
                                        "Удалить выбранный документ вместе с файлами")
+        self.act_export = self._action("Экспорт базы…", self.export_archive, "Ctrl+E",
+                                       "Сохранить всю базу с файлами в один zip-архив "
+                                       "(резервная копия или перенос на другой компьютер)")
+        self.act_import = self._action("Импорт базы…", self.import_archive, "Ctrl+I",
+                                       "Загрузить базу из zip-архива (текущие данные будут заменены)")
 
         mb = self.menuBar()
         m = mb.addMenu("Файл")
-        m.addAction(self._action("Создать архив…", self.export_archive, None,
-                                 "Сохранить весь реестр с файлами в один zip-файл"))
-        m.addAction(self._action("Восстановить из архива…", self.import_archive, None,
-                                 "Заменить текущие данные содержимым архива"))
+        m.addAction(self.act_export)
+        m.addAction(self.act_import)
         m.addAction(self._action("Открыть папку резервных копий", self.open_backup_dir))
         m.addSeparator()
         m.addAction(self._action("Выход", self.close, "Ctrl+Q"))
@@ -445,7 +453,7 @@ class MainWindow(QMainWindow):
     # ---------- архивы ----------
     def export_archive(self):
         default = archive.archive_name()
-        path, _ = QFileDialog.getSaveFileName(self, "Создать архив реестра", default,
+        path, _ = QFileDialog.getSaveFileName(self, "Экспорт базы в архив", default,
                                               "Архив реестра (*.zip)")
         if not path:
             return
@@ -462,11 +470,11 @@ class MainWindow(QMainWindow):
         QMessageBox.information(
             self, "Архив создан",
             f"Архив сохранён:\n{path}\n\nДокументов: {m['documents']}, файлов: {m['files']}.\n\n"
-            "Чтобы перенести реестр на другой компьютер, скопируйте этот файл и выберите там\n"
-            "«Файл → Восстановить из архива…».")
+            "Чтобы перенести реестр на другой компьютер, скопируйте этот файл\n"
+            "и нажмите там кнопку «Импорт базы…».")
 
     def import_archive(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Восстановить из архива", archive.backup_dir(self.reg),
+        path, _ = QFileDialog.getOpenFileName(self, "Импорт базы из архива", archive.backup_dir(self.reg),
                                               "Архив реестра (*.zip)")
         if not path:
             return
@@ -481,7 +489,7 @@ class MainWindow(QMainWindow):
         current = len(self.reg.documents())
         box = QMessageBox(self)
         box.setIcon(QMessageBox.Warning)
-        box.setWindowTitle("Восстановление из архива")
+        box.setWindowTitle("Импорт базы")
         box.setText("Текущие данные будут заменены содержимым архива.")
         box.setInformativeText(
             f"Архив от {created}: документов {docs}, файлов {files}.\n"
@@ -504,7 +512,7 @@ class MainWindow(QMainWindow):
         self.rebuild_tabs()
         QMessageBox.information(
             self, "Готово",
-            f"Данные восстановлены из архива.\nДокументов: {len(self.reg.documents())}.\n\n"
+            f"База загружена из архива.\nДокументов: {len(self.reg.documents())}.\n\n"
             f"Прежнее состояние сохранено в:\n{safety}")
 
     def open_backup_dir(self):
