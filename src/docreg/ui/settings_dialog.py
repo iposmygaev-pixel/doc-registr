@@ -1,11 +1,13 @@
 """Окно настроек: срок предупреждения, виды документов, свои поля."""
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout,
-    QHeaderView, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox,
-    QPushButton, QSpinBox, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
+    QFileDialog, QFormLayout, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit,
+    QListWidget, QListWidgetItem, QMessageBox, QPushButton, QSpinBox, QTableWidget,
+    QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
 )
 
+from .. import archive
 from ..storage import FIELD_KINDS
 from .common import open_path
 
@@ -39,8 +41,6 @@ class SettingsDialog(QDialog):
         h.addWidget(path)
         h.addWidget(b)
         f.addRow("Папка с данными:", h)
-        f.addRow(QLabel("Для резервной копии достаточно скопировать папку «data» целиком.\n"
-                        "Копия базы также создаётся автоматически раз в день (data\\backup)."))
         tabs.addTab(w, "Общие")
 
         # типы
@@ -80,6 +80,52 @@ class SettingsDialog(QDialog):
         v.addStretch()
         h.addLayout(v)
         tabs.addTab(w, "Свои поля")
+
+        # резервные копии
+        w = QWidget()
+        f = QFormLayout(w)
+        h = QHBoxLayout()
+        self.bk_dir = QLineEdit(reg.setting("backup_dir") or "")
+        self.bk_dir.setPlaceholderText(f"по умолчанию: {reg.backup_dir}")
+        b_pick = QPushButton("Выбрать…")
+        b_pick.clicked.connect(self._pick_backup_dir)
+        b_def = QPushButton("По умолчанию")
+        b_def.clicked.connect(lambda: self.bk_dir.setText(""))
+        h.addWidget(self.bk_dir)
+        h.addWidget(b_pick)
+        h.addWidget(b_def)
+        f.addRow("Папка для архивов:", h)
+        self.bk_every = QSpinBox()
+        self.bk_every.setRange(0, 365)
+        self.bk_every.setSuffix(" дн.")
+        self.bk_every.setSpecialValueText("выключено")
+        self.bk_every.setValue(archive.every_days(reg))
+        f.addRow("Создавать архив каждые:", self.bk_every)
+        self.bk_keep = QSpinBox()
+        self.bk_keep.setRange(1, 999)
+        self.bk_keep.setValue(archive.keep_count(reg))
+        f.addRow("Хранить последних архивов:", self.bk_keep)
+        last = archive.last_backup(reg)
+        self.bk_last = QLabel(last.strftime("%d.%m.%Y %H:%M") if last else "ещё не создавалась")
+        f.addRow("Последняя резервная копия:", self.bk_last)
+        h = QHBoxLayout()
+        b_now = QPushButton("Создать архив сейчас")
+        b_now.clicked.connect(self._backup_now)
+        b_open = QPushButton("Открыть папку архивов")
+        b_open.clicked.connect(lambda: open_path(archive.backup_dir(self.reg)))
+        h.addWidget(b_now)
+        h.addWidget(b_open)
+        h.addStretch()
+        f.addRow(h)
+        info = QLabel(
+            "Архив — один zip-файл с базой и всеми прикреплёнными файлами.\n"
+            "Архив создаётся автоматически при запуске программы, если с прошлого прошло\n"
+            "указанное число дней. Лучше выбрать папку на другом диске, флешке или в облачной папке.\n\n"
+            "Перенос на другой компьютер: «Файл → Создать архив…», затем на новом компьютере\n"
+            "«Файл → Восстановить из архива…».")
+        info.setWordWrap(True)
+        f.addRow(info)
+        tabs.addTab(w, "Резервные копии")
 
         bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         bb.accepted.connect(self.accept_settings)
@@ -212,7 +258,32 @@ class SettingsDialog(QDialog):
             self.refresh()
             self.fields_tbl.selectRow(r + step)
 
+    def _pick_backup_dir(self):
+        d = QFileDialog.getExistingDirectory(self, "Папка для архивов",
+                                             self.bk_dir.text() or self.reg.backup_dir)
+        if d:
+            self.bk_dir.setText(d)
+
+    def _save_backup_settings(self):
+        self.reg.set_setting("backup_dir", self.bk_dir.text().strip())
+        self.reg.set_setting("backup_every_days", self.bk_every.value())
+        self.reg.set_setting("backup_keep", self.bk_keep.value())
+
+    def _backup_now(self):
+        self._save_backup_settings()
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            path = archive.run_backup(self.reg)
+        except Exception as e:
+            QApplication.restoreOverrideCursor()
+            QMessageBox.critical(self, "Резервная копия", f"Не удалось создать архив:\n{e}")
+            return
+        QApplication.restoreOverrideCursor()
+        self.bk_last.setText(archive.last_backup(self.reg).strftime("%d.%m.%Y %H:%M"))
+        QMessageBox.information(self, "Резервная копия", f"Архив создан:\n{path}")
+
     def accept_settings(self):
         self.reg.set_setting("warn_days", self.warn.value())
         self.reg.set_setting("remind", "1" if self.remind.isChecked() else "0")
+        self._save_backup_settings()
         self.accept()

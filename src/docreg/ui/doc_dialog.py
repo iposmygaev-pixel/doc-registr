@@ -26,6 +26,13 @@ class DocDialog(QDialog):
         self.custom_widgets = {}
 
         lay = QVBoxLayout(self)
+        self.lock_banner = QLabel(
+            "Документ защищён от изменений (только просмотр). "
+            "Чтобы изменить его, отметьте внизу «Разрешить изменение».")
+        self.lock_banner.setWordWrap(True)
+        self.lock_banner.setStyleSheet(
+            "QLabel { background: #fff4d6; color: #5c4400; border: 1px solid #e6c766; padding: 6px; }")
+        lay.addWidget(self.lock_banner)
         self.tabs = QTabWidget()
         lay.addWidget(self.tabs)
         self._build_main(type_id)
@@ -309,7 +316,7 @@ class DocDialog(QDialog):
         files = self._current_files()
         for role, (lbl, _, b_open, b_del) in self.slot_widgets.items():
             cur = [f for f in files if f[1] == role]
-            lbl.setText(cur[-1][2] if cur else "— не прикреплён —")
+            lbl.setText(cur[-1][2] if cur else "файл не прикреплён")
             lbl.setProperty("key", cur[-1][0] if cur else None)
         self.att_list.clear()
         for key, role, name in files:
@@ -412,8 +419,9 @@ class DocDialog(QDialog):
             b_del.setEnabled(ed and lbl.property("key") is not None)
             b_open.setEnabled(lbl.property("key") is not None)
         self.btn_save.setEnabled(ed)
+        self.lock_banner.setVisible(bool(self.locked) and not ed)
         if self.locked:
-            self.setWindowTitle(self.doc.label + ("" if ed else "  🔒 изменение заблокировано"))
+            self.setWindowTitle(self.doc.label + ("  — редактирование" if ed else "  — только просмотр"))
         self._recalc_enabled_only()
 
     def _recalc_enabled_only(self):

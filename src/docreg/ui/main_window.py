@@ -2,13 +2,15 @@
 import json
 
 from PySide6.QtCore import QSortFilterProxyModel, Qt, QTimer
-from PySide6.QtGui import QAction, QBrush, QColor, QStandardItemModel
+from PySide6.QtGui import QAction, QBrush, QColor, QKeySequence, QStandardItemModel
 from PySide6.QtWidgets import (
-    QAbstractItemView, QComboBox, QInputDialog, QLineEdit, QMainWindow, QMenu, QMessageBox,
+    QAbstractItemView, QApplication, QComboBox, QFileDialog, QInputDialog, QLabel, QLineEdit,
+    QMainWindow, QMenu, QMessageBox,
     QTabBar, QTableView, QToolBar, QVBoxLayout, QWidget,
 )
 
 from .. import APP_NAME, __version__
+from .. import archive
 from .. import status as st
 from ..storage import ROLE_ATTACH, ROLE_SIGNED, ROLE_SOURCE, fmt_date
 from .common import STATUS_COLORS, SortItem, open_path
@@ -18,8 +20,8 @@ from .settings_dialog import SettingsDialog
 
 class MainWindow(QMainWindow):
     BASE_COLS = ["Вид", "Номер", "Статус", "Дата подписания", "Срок, дн.", "Действует до",
-                 "Осталось дн.", "Краткое содержание", "Ответственный", "Word", "PDF",
-                 "Прил.", "Отменён документом"]
+                 "Осталось дн.", "Краткое содержание", "Ответственный", "Исходник", "PDF",
+                 "Приложений", "Отменён документом"]
 
     def __init__(self, reg):
         super().__init__()
@@ -27,33 +29,32 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(f"{APP_NAME} {__version__}")
         self.resize(1280, 720)
 
-        tb = QToolBar()
+        self._build_menu()
+
+        tb = QToolBar("Основные действия")
         tb.setMovable(False)
         tb.setToolButtonStyle(Qt.ToolButtonTextOnly)
         self.addToolBar(tb)
-        for text, fn in (("➕ Новый документ", self.new_doc), ("Открыть", self.open_doc),
-                         ("Удалить", self.delete_doc)):
-            a = QAction(text, self)
-            a.triggered.connect(fn)
-            tb.addAction(a)
+        tb.addAction(self.act_new)
+        tb.addAction(self.act_open)
+        tb.addAction(self.act_delete)
         tb.addSeparator()
+        tb.addWidget(QLabel("  Найти: "))
         self.search = QLineEdit()
-        self.search.setPlaceholderText("Поиск: номер, содержание, ответственный…")
+        self.search.setPlaceholderText("номер, содержание, ответственный…")
         self.search.setClearButtonEnabled(True)
-        self.search.setMaximumWidth(320)
+        self.search.setMinimumWidth(260)
+        self.search.setMaximumWidth(360)
         self.search.textChanged.connect(self.refresh)
         tb.addWidget(self.search)
+        tb.addWidget(QLabel("   Статус: "))
         self.status_cb = QComboBox()
-        self.status_cb.addItem("Все статусы", None)
+        self.status_cb.addItem("Все", None)
+        self.status_cb.addItem("Действующие (все)", "__valid__")
         for s in st.ALL_STATUSES:
             self.status_cb.addItem(s, s)
-        self.status_cb.addItem("Действующие (все)", "__valid__")
         self.status_cb.currentIndexChanged.connect(self.refresh)
         tb.addWidget(self.status_cb)
-        tb.addSeparator()
-        a = QAction("⚙ Настройки", self)
-        a.triggered.connect(self.settings)
-        tb.addAction(a)
 
         central = QWidget()
         v = QVBoxLayout(central)
@@ -87,6 +88,50 @@ class MainWindow(QMainWindow):
         self._width_timer = QTimer(self, singleShot=True, interval=600, timeout=self._save_widths)
         self._loading = False
         self.rebuild_tabs()
+
+    # ---------- меню ----------
+    def _action(self, text, fn, shortcut=None, tip=None):
+        a = QAction(text, self)
+        a.triggered.connect(lambda checked=False: fn())
+        if shortcut:
+            a.setShortcut(QKeySequence(shortcut))
+        if tip:
+            a.setStatusTip(tip)
+            a.setToolTip(tip)
+        return a
+
+    def _build_menu(self):
+        self.act_new = self._action("Новый документ", self.new_doc, "Ctrl+N",
+                                    "Добавить документ на текущую вкладку")
+        self.act_open = self._action("Открыть", self.open_doc, None,
+                                     "Открыть карточку выбранного документа")
+        self.act_delete = self._action("Удалить", self.delete_doc, None,
+                                       "Удалить выбранный документ вместе с файлами")
+
+        mb = self.menuBar()
+        m = mb.addMenu("Файл")
+        m.addAction(self._action("Создать архив…", self.export_archive, None,
+                                 "Сохранить весь реестр с файлами в один zip-файл"))
+        m.addAction(self._action("Восстановить из архива…", self.import_archive, None,
+                                 "Заменить текущие данные содержимым архива"))
+        m.addAction(self._action("Открыть папку резервных копий", self.open_backup_dir))
+        m.addSeparator()
+        m.addAction(self._action("Выход", self.close, "Ctrl+Q"))
+
+        m = mb.addMenu("Документ")
+        for a in (self.act_new, self.act_open, self.act_delete):
+            m.addAction(a)
+        m.addSeparator()
+        m.addAction(self._action("Найти…", lambda: self.search.setFocus(), "Ctrl+F"))
+
+        m = mb.addMenu("Сервис")
+        m.addAction(self._action("Настройки…", self.settings, None,
+                                 "Срок предупреждения, виды документов, свои поля, резервные копии"))
+        m.addAction(self._action("Показать истекающие документы", lambda: self.remind(force=True)))
+
+        m = mb.addMenu("Справка")
+        m.addAction(self._action("Где хранятся данные", self.show_data_location))
+        m.addAction(self._action("О программе", self.about))
 
     # ---------- вкладки ----------
     def rebuild_tabs(self):
@@ -150,8 +195,8 @@ class MainWindow(QMainWindow):
                          d.days_left if d.days_left is not None else 10 ** 9),
                 SortItem(d.subject.replace("\n", " ")),
                 SortItem(d.responsible),
-                SortItem("📄" if src else "", 1 if src else 0),
-                SortItem("📕" if sig else "", 1 if sig else 0),
+                SortItem("есть" if src else "—", 1 if src else 0),
+                SortItem("есть" if sig else "—", 1 if sig else 0),
                 SortItem(str(n_att) if n_att else "", n_att),
                 SortItem(d.cancelled_by_label),
             ]
@@ -160,7 +205,7 @@ class MainWindow(QMainWindow):
                 if f["kind"] == "date":
                     row.append(SortItem(fmt_date(val), val))
                 elif f["kind"] == "check":
-                    row.append(SortItem("✓" if val else "", 1 if val else 0))
+                    row.append(SortItem("да" if val else "", 1 if val else 0))
                 elif f["kind"] == "number":
                     try:
                         row.append(SortItem(val, float(val)))
@@ -217,7 +262,7 @@ class MainWindow(QMainWindow):
         hidden, widths = saved.get("hidden", []), saved.get("widths", {})
         defaults = {"Вид": 140, "Номер": 90, "Статус": 105, "Дата подписания": 110, "Срок, дн.": 75,
                     "Действует до": 100, "Осталось дн.": 90, "Краткое содержание": 300,
-                    "Ответственный": 140, "Word": 50, "PDF": 50, "Прил.": 50,
+                    "Ответственный": 140, "Исходник": 75, "PDF": 60, "Приложений": 85,
                     "Отменён документом": 200, "Примечание": 220}
         for i, name in enumerate(cols):
             if i == 0 and self.current_type() is not None:
@@ -338,13 +383,16 @@ class MainWindow(QMainWindow):
         SettingsDialog(self.reg, self).exec()
         self.rebuild_tabs()
 
-    def remind(self):
-        if self.reg.setting("remind", "1") != "1":
+    def remind(self, force=False):
+        if not force and self.reg.setting("remind", "1") != "1":
             return
         docs = self.reg.documents()
         exp = sorted((d for d in docs if d.status == st.STATUS_EXPIRING), key=lambda d: d.days_left)
         recent = [d for d in docs if d.status == st.STATUS_EXPIRED and d.days_left >= -30]
         if not exp and not recent:
+            if force:
+                QMessageBox.information(self, "Сроки документов",
+                                        "Нет документов, которые скоро истекают или недавно истекли.")
             return
         lines = []
         if exp:
@@ -354,3 +402,99 @@ class MainWindow(QMainWindow):
             lines.append("<br><b>Истекли за последние 30 дней:</b>")
             lines += [f"• {d.label} — истёк {d.end_date:%d.%m.%Y}" for d in recent]
         QMessageBox.information(self, "Сроки документов", "<br>".join(lines))
+
+    def startup(self):
+        """Действия после открытия окна: автоматический архив и напоминание."""
+        if archive.backup_due(self.reg):
+            try:
+                path = archive.run_backup(self.reg)
+                self.statusBar().showMessage(f"Создана резервная копия: {path}", 15000)
+            except Exception as e:
+                QMessageBox.warning(self, "Резервная копия",
+                                    f"Не удалось создать автоматическую резервную копию:\n{e}\n\n"
+                                    "Проверьте папку резервных копий в настройках.")
+        self.remind()
+
+    # ---------- архивы ----------
+    def export_archive(self):
+        default = archive.archive_name()
+        path, _ = QFileDialog.getSaveFileName(self, "Создать архив реестра", default,
+                                              "Архив реестра (*.zip)")
+        if not path:
+            return
+        if not path.lower().endswith(".zip"):
+            path += ".zip"
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            m = archive.export_archive(self.reg, path)
+        except Exception as e:
+            QApplication.restoreOverrideCursor()
+            QMessageBox.critical(self, "Архив", f"Не удалось создать архив:\n{e}")
+            return
+        QApplication.restoreOverrideCursor()
+        QMessageBox.information(
+            self, "Архив создан",
+            f"Архив сохранён:\n{path}\n\nДокументов: {m['documents']}, файлов: {m['files']}.\n\n"
+            "Чтобы перенести реестр на другой компьютер, скопируйте этот файл и выберите там\n"
+            "«Файл → Восстановить из архива…».")
+
+    def import_archive(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Восстановить из архива", archive.backup_dir(self.reg),
+                                              "Архив реестра (*.zip)")
+        if not path:
+            return
+        try:
+            m = archive.read_manifest(path)
+        except archive.ArchiveError as e:
+            QMessageBox.critical(self, "Архив", str(e))
+            return
+        created = m.get("created_at", "неизвестно")
+        docs = m.get("documents", "?")
+        files = m.get("files", "?")
+        current = len(self.reg.documents())
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Warning)
+        box.setWindowTitle("Восстановление из архива")
+        box.setText("Текущие данные будут заменены содержимым архива.")
+        box.setInformativeText(
+            f"Архив от {created}: документов {docs}, файлов {files}.\n"
+            f"Сейчас в реестре документов: {current}.\n\n"
+            "Перед заменой текущее состояние будет автоматически сохранено\n"
+            "в папку резервных копий (файл before_import_…zip).")
+        b_ok = box.addButton("Заменить данные", QMessageBox.DestructiveRole)
+        box.addButton("Отмена", QMessageBox.RejectRole)
+        box.exec()
+        if box.clickedButton() is not b_ok:
+            return
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            m, safety = archive.import_archive(self.reg, path)
+        except Exception as e:
+            QApplication.restoreOverrideCursor()
+            QMessageBox.critical(self, "Архив", f"Восстановление не выполнено, данные не изменены:\n{e}")
+            return
+        QApplication.restoreOverrideCursor()
+        self.rebuild_tabs()
+        QMessageBox.information(
+            self, "Готово",
+            f"Данные восстановлены из архива.\nДокументов: {len(self.reg.documents())}.\n\n"
+            f"Прежнее состояние сохранено в:\n{safety}")
+
+    def open_backup_dir(self):
+        open_path(archive.backup_dir(self.reg))
+
+    def show_data_location(self):
+        QMessageBox.information(
+            self, "Где хранятся данные",
+            f"Папка данных:\n{self.reg.data_dir}\n\n"
+            "• registry.db — база реестра\n"
+            "• files — прикреплённые файлы (по папке на документ)\n"
+            "• backup — резервные копии\n\n"
+            f"Папка резервных копий (архивы):\n{archive.backup_dir(self.reg)}")
+
+    def about(self):
+        QMessageBox.about(
+            self, "О программе",
+            f"<b>{APP_NAME}</b><br>Версия {__version__}<br><br>"
+            "Учёт документов со сроком действия: статусы, файлы Word и PDF,<br>"
+            "защита от изменений, история, резервные копии.")

@@ -112,6 +112,10 @@ class Registry:
         os.makedirs(self.files_dir, exist_ok=True)
         self.db_path = os.path.join(self.data_dir, "registry.db")
         self._backup()
+        self._open()
+
+    def _open(self):
+        """Открывает базу (создаёт таблицы, если их нет)."""
         self.con = sqlite3.connect(self.db_path)
         self.con.row_factory = sqlite3.Row
         self.con.execute("PRAGMA foreign_keys = ON")
@@ -121,12 +125,20 @@ class Registry:
                 self.con.execute("INSERT INTO doc_types(name, sort) VALUES (?,?)", (n, i))
         self.con.commit()
 
+    def close(self):
+        self.con.close()
+
+    @property
+    def backup_dir(self):
+        """Папка для ежедневных копий базы и архивов по умолчанию."""
+        return os.path.join(self.data_dir, "backup")
+
     # ---------- служебное ----------
     def _backup(self):
         """Копия базы раз в день, хранятся последние 15."""
         if not os.path.exists(self.db_path):
             return
-        bdir = os.path.join(self.data_dir, "backup")
+        bdir = self.backup_dir
         os.makedirs(bdir, exist_ok=True)
         target = os.path.join(bdir, f"registry_{dt.date.today():%Y%m%d}.db")
         if not os.path.exists(target):
