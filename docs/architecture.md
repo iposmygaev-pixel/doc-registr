@@ -14,7 +14,7 @@
 | `docreg/storage.py` | Класс `Registry`: схема БД, документы, виды, свои поля, файлы, история, настройки, ежедневная копия базы. Класс `Doc`: запись документа и вычисляемые поля |
 | `docreg/archive.py` | Архивы: `export_archive`, `read_manifest`, `import_archive`, автоматические копии (`backup_due`, `run_backup`, `prune`). Не зависит от Qt |
 | `docreg/ui/common.py` | Цвета статусов, работа с датами Qt, открытие файлов системой |
-| `docreg/ui/main_window.py` | `MainWindow`: вкладки видов, таблица (`QStandardItemModel` + `QSortFilterProxyModel`), поиск, фильтр, меню столбцов, напоминание |
+| `docreg/ui/main_window.py` | `MainWindow`: список видов документов слева (`QListWidget` в `QSplitter`), таблица (`QStandardItemModel` + `QSortFilterProxyModel`), поиск, фильтр, меню столбцов, напоминание |
 | `docreg/ui/doc_dialog.py` | `DocDialog`: карточка с вкладками «Документ», «Файлы», «История», блокировка, описание изменений для истории |
 | `docreg/ui/settings_dialog.py` | `SettingsDialog`: общие настройки, виды документов, свои поля |
 | `docreg/app.py` | Создаёт `QApplication`, открывает `Registry`, показывает главное окно |

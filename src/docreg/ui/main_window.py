@@ -1,12 +1,12 @@
-"""Главное окно: вкладки по видам документов, таблица, поиск, напоминание."""
+"""Главное окно: список видов документов слева, таблица справа, поиск, напоминание."""
 import json
 
 from PySide6.QtCore import QSortFilterProxyModel, Qt, QTimer
 from PySide6.QtGui import QAction, QBrush, QColor, QKeySequence, QStandardItemModel
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QComboBox, QFileDialog, QInputDialog, QLabel, QLineEdit,
-    QMainWindow, QMenu, QMessageBox,
-    QTabBar, QTableView, QToolBar, QVBoxLayout, QWidget,
+    QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox, QSplitter,
+    QTableView, QToolBar, QVBoxLayout, QWidget,
 )
 
 from .. import APP_NAME, __version__
@@ -56,13 +56,20 @@ class MainWindow(QMainWindow):
         self.status_cb.currentIndexChanged.connect(self.refresh)
         tb.addWidget(self.status_cb)
 
+        # слева — список видов документов, справа — таблица
+        self.nav = QListWidget()
+        self.nav.setMinimumWidth(170)
+        self.nav.setSpacing(3)
+        self.nav.currentRowChanged.connect(self._nav_changed)
+        nav_box = QWidget()
+        nv = QVBoxLayout(nav_box)
+        nv.setContentsMargins(6, 4, 0, 4)
+        nv.addWidget(QLabel("Виды документов"))
+        nv.addWidget(self.nav)
+
         central = QWidget()
         v = QVBoxLayout(central)
-        v.setContentsMargins(6, 4, 6, 4)
-        self.tabbar = QTabBar()
-        self.tabbar.setExpanding(False)
-        self.tabbar.currentChanged.connect(self._tab_changed)
-        v.addWidget(self.tabbar)
+        v.setContentsMargins(0, 4, 6, 4)
         self.view = QTableView()
         self.model = QStandardItemModel()
         self.proxy = QSortFilterProxyModel()
@@ -84,7 +91,13 @@ class MainWindow(QMainWindow):
         hh.customContextMenuRequested.connect(self._header_menu)
         hh.sectionResized.connect(lambda *_: self._save_widths_later())
         v.addWidget(self.view)
-        self.setCentralWidget(central)
+        splitter = QSplitter(Qt.Horizontal)
+        splitter.addWidget(nav_box)
+        splitter.addWidget(central)
+        splitter.setStretchFactor(1, 1)
+        splitter.setSizes([210, 1070])
+        splitter.setChildrenCollapsible(False)
+        self.setCentralWidget(splitter)
         self._width_timer = QTimer(self, singleShot=True, interval=600, timeout=self._save_widths)
         self._loading = False
         self.rebuild_tabs()
@@ -102,7 +115,7 @@ class MainWindow(QMainWindow):
 
     def _build_menu(self):
         self.act_new = self._action("Новый документ", self.new_doc, "Ctrl+N",
-                                    "Добавить документ на текущую вкладку")
+                                    "Добавить документ выбранного слева вида")
         self.act_open = self._action("Открыть", self.open_doc, None,
                                      "Открыть карточку выбранного документа")
         self.act_delete = self._action("Удалить", self.delete_doc, None,
@@ -133,27 +146,40 @@ class MainWindow(QMainWindow):
         m.addAction(self._action("Где хранятся данные", self.show_data_location))
         m.addAction(self._action("О программе", self.about))
 
-    # ---------- вкладки ----------
+    # ---------- список видов слева ----------
     def rebuild_tabs(self):
-        cur = self.tabbar.tabData(self.tabbar.currentIndex()) if self.tabbar.count() else None
-        self.tabbar.blockSignals(True)
-        while self.tabbar.count():
-            self.tabbar.removeTab(0)
-        self.tabbar.addTab("Все")
-        self.tabbar.setTabData(0, None)
+        """Перестраивает список видов документов (после изменения настроек, восстановления)."""
+        cur = self.current_type() if self.nav.count() else None
+        self.nav.blockSignals(True)
+        self.nav.clear()
+        it = QListWidgetItem("Все документы")
+        it.setData(Qt.UserRole, None)
+        self.nav.addItem(it)
         for t in self.reg.types():
-            i = self.tabbar.addTab(t["name"])
-            self.tabbar.setTabData(i, t["id"])
-        idx = next((i for i in range(self.tabbar.count()) if self.tabbar.tabData(i) == cur), 0)
-        self.tabbar.setCurrentIndex(idx)
-        self.tabbar.blockSignals(False)
+            it = QListWidgetItem(t["name"])
+            it.setData(Qt.UserRole, t["id"])
+            it.setData(Qt.UserRole + 1, t["name"])
+            self.nav.addItem(it)
+        row = next((i for i in range(self.nav.count())
+                    if self.nav.item(i).data(Qt.UserRole) == cur), 0)
+        self.nav.setCurrentRow(row)
+        self.nav.blockSignals(False)
         self.refresh()
 
-    def _tab_changed(self, _):
+    def _nav_changed(self, _):
         self.refresh()
 
     def current_type(self):
-        return self.tabbar.tabData(self.tabbar.currentIndex())
+        it = self.nav.currentItem()
+        return it.data(Qt.UserRole) if it else None
+
+    def _update_nav_counts(self, all_docs):
+        for i in range(self.nav.count()):
+            it = self.nav.item(i)
+            tid = it.data(Qt.UserRole)
+            n = sum(1 for d in all_docs if tid is None or d.type_id == tid)
+            name = "Все документы" if tid is None else it.data(Qt.UserRole + 1)
+            it.setText(f"{name} ({n})")
 
     def _tab_key(self):
         return f"cols_{self.current_type() or 'all'}"
@@ -244,6 +270,7 @@ class MainWindow(QMainWindow):
         else:
             self.view.sortByColumn(3, Qt.DescendingOrder)
         self._update_status(all_docs)
+        self._update_nav_counts(all_docs)
         self._loading = False
 
     def _update_status(self, all_docs):
