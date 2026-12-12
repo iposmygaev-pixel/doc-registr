@@ -168,3 +168,18 @@ def test_signed_file_column(reg, type_ids, tmp_path):
     report.build_report(reg, str(path))
     ws = load_workbook(path)["Реестр"]
     assert ws.cell(row=HR + 1, column=_col(ws, "PDF")).value == "есть"
+
+
+def test_links_column(reg, type_ids, tmp_path):
+    from docreg.storage import LINK_EXTEND
+    t = type_ids["Приказ"]
+    base = reg.save_document(None, make_values(t, "Д-1", "2026-01-01", 30), {})
+    reg.save_document(None, make_values(t, "ДС-1", "2026-01-20"), {}, links=[
+        {"kind": LINK_EXTEND, "target_id": base, "new_end": "2027-06-30", "permanent": False}])
+    path = tmp_path / "r.xlsx"
+    report.build_report(reg, str(path), today=TODAY)
+    ws = load_workbook(path)["Реестр"]
+    rows = {ws.cell(row=r, column=_col(ws, "Номер")).value: r for r in range(HR + 1, ws.max_row + 1)}
+    cell = ws.cell(row=rows["Д-1"], column=_col(ws, "Продлён / изменён"))
+    assert cell.value.startswith("продлён до 30.06.2027: Приказ № ДС-1") and cell.alignment.wrap_text
+    assert ws.cell(row=rows["Д-1"], column=_col(ws, "Действует до")).value == dt.datetime(2027, 6, 30)

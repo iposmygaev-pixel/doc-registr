@@ -16,7 +16,7 @@ from openpyxl.utils import get_column_letter
 from . import APP_NAME, __version__
 from . import status as st
 from .formats import parse_date, parse_number
-from .storage import ROLE_ATTACH, ROLE_SIGNED, ROLE_SOURCE, current_user, reminders
+from .storage import ROLE_ATTACH, ROLE_SIGNED, ROLE_SOURCE, current_user, links_summary, reminders
 
 DATE_FORMAT = "DD.MM.YYYY"
 RECENT_DAYS = 30
@@ -104,8 +104,10 @@ def _custom_value(kind, raw):
 REGISTER_COLS = [
     ("Вид", 20), ("Номер", 12), ("Статус", 13), ("Дата подписания", 12), ("Срок, дн.", 9),
     ("Действует до", 12), ("Осталось дн.", 10), ("Краткое содержание", 45), ("Ответственный", 18),
-    ("Отменён документом", 28), ("Дата отмены", 12), ("Исходник", 9), ("PDF", 7), ("Приложений", 10),
+    ("Отменён документом", 28), ("Дата отмены", 12), ("Продлён / изменён", 30), ("Исходник", 9),
+    ("PDF", 7), ("Приложений", 10),
 ]
+WRAP_COLS = ("Краткое содержание", "Отменён документом", "Продлён / изменён", "Примечание")
 
 
 def _register_sheet(ws, docs, fields, info, today):
@@ -125,6 +127,7 @@ def _register_sheet(ws, docs, fields, info, today):
             (d.days_left if d.days_left is not None and not cancelled else None, None),
             (d.subject, None), (d.responsible, None), (d.cancelled_by_label, None),
             (parse_date(d.cancel_date), DATE_FORMAT),
+            (links_summary(d), None),
             ("есть" if d.file_of(ROLE_SOURCE) else "нет", None),
             ("есть" if d.file_of(ROLE_SIGNED) else "нет", None),
             (n_att or None, None),
@@ -134,7 +137,7 @@ def _register_sheet(ws, docs, fields, info, today):
         for col, (value, fmt) in enumerate(values, start=1):
             c = _put(ws, i, col, value if value != "" else None, fmt)
             c.border = BORDER
-            c.alignment = Alignment(vertical="top", wrap_text=col in (8, 10, len(values)))
+            c.alignment = Alignment(vertical="top", wrap_text=titles[col - 1] in WRAP_COLS)
             if cancelled:
                 c.font = GREY
         bg, fg = STATUS_COLORS[d.status]

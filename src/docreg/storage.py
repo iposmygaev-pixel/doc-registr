@@ -14,6 +14,8 @@ from .formats import fmt_date, fmt_timestamp, parse_date, to_posix
 __all__ = [
     "ROLE_SOURCE", "ROLE_SIGNED", "ROLE_ATTACH", "FIELD_KINDS", "DEFAULT_TYPES",
     "Doc", "Registry", "RegistryError", "FileCheck", "filter_documents", "reminders",
+    "LINK_EXTEND", "LINK_AMEND", "LINK_KINDS", "DATE_FIELDS", "effective_extension",
+    "extension_text", "link_state", "links_summary",
     "parse_date", "fmt_date", "app_dir", "current_user",
 ]
 
@@ -29,6 +31,14 @@ DEFAULT_TYPES = ["Служебная записка", "Приказ", "Расп�
 # Фильтр «все действующие» для filter_documents
 FILTER_VALID = "__valid__"
 
+# Даты, по которым можно отбирать документы (filter_documents, date_field)
+DATE_FIELDS = {"sign_date": "Дата подписания", "end_date": "Действует до", "cancel_date": "Дата отмены"}
+
+# Связи между документами: документ doc_id … документ target_id
+LINK_EXTEND = "extend"
+LINK_AMEND = "amend"
+LINK_KINDS = {LINK_EXTEND: "Продлевает срок", LINK_AMEND: "Вносит изменения"}
+
 DAILY_BACKUPS_KEEP = 15
 MAX_TERM_DAYS = 36500
 DEFAULT_TRASH_DAYS = 30          # через сколько дней документ удаляется из корзины навсегда
@@ -41,7 +51,7 @@ IGNORED_FILES = ("thumbs.db", "desktop.ini")
 IGNORED_PREFIXES = (".", "~$")
 
 # Версия схемы базы (PRAGMA user_version). Повышается вместе с новой миграцией в _migrate().
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 class RegistryError(ValueError):
@@ -95,13 +105,18 @@ CREATE TABLE IF NOT EXISTS files (
     id INTEGER PRIMARY KEY,
     doc_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
     role TEXT NOT NULL, orig_name TEXT NOT NULL, stored_path TEXT NOT NULL,
-    added_at TEXT, added_by TEXT);
+    added_at TEXT, added_by TEXT, replaced_at TEXT, replaced_by TEXT);
 CREATE TABLE IF NOT EXISTS history (
     id INTEGER PRIMARY KEY,
     doc_id INTEGER REFERENCES documents(id) ON DELETE CASCADE,
     ts TEXT, user TEXT, action TEXT, details TEXT);
 CREATE TABLE IF NOT EXISTS deletion_log (
     id INTEGER PRIMARY KEY, ts TEXT, user TEXT, doc_label TEXT, details TEXT);
+CREATE TABLE IF NOT EXISTS doc_links (
+    doc_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+    target_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL, new_end TEXT, permanent INTEGER DEFAULT 0,
+    PRIMARY KEY (doc_id, target_id, kind));
 """
 
 TEXT_COLS = ("number", "subject", "responsible", "note", "cancel_other")
@@ -125,6 +140,10 @@ class Doc:
         self.days_left = None
         self.cancelled_by_label = ""
         self.cancel_ref_active = True   # отменяющий документ из реестра не в корзине
+        self.links_out = []             # связи, заданные в этом документе (он продлевает/изменяет)
+        self.links_in = []              # связи других документов с этим
+        self.extended_by = None         # действующее продление (элемент links_in) или None
+        self.base_end_date = None       # дата окончания по сроку, без продления
 
     @property
     def label(self):
@@ -139,13 +158,28 @@ class Doc:
         """Указан отменяющий документ: из реестра (и он не в корзине) или вне реестра."""
         return bool((self.cancelled_by and self.cancel_ref_active) or self.cancel_other.strip())
 
+    @property
+    def current_files(self):
+        """Файлы без прежних версий."""
+        return [f for f in self.files if not f.get("replaced_at")]
+
+    def versions(self, role=None):
+        """Прежние версии файлов (заменённые), сначала новые."""
+        out = [f for f in self.files if f.get("replaced_at") and (role is None or f["role"] == role)]
+        return sorted(out, key=lambda f: (f["replaced_at"], f["id"]), reverse=True)
+
     def file_of(self, role):
-        """Последний прикреплённый файл указанной роли."""
+        """Текущий файл указанной роли (последний прикреплённый)."""
         found = None
-        for f in self.files:
+        for f in self.current_files:
             if f["role"] == role:
                 found = f
         return found
+
+    @property
+    def amended_by(self):
+        """Документы (не из корзины), которые вносят изменения в этот."""
+        return [x for x in self.links_in if x["kind"] == LINK_AMEND and not x["trashed"]]
 
     def search_text(self):
         parts = [self.number, self.subject, self.responsible, self.note, self.type_name,
@@ -154,9 +188,29 @@ class Doc:
 
 
 # ---------------------------------------------------------------- выборки без базы
-def filter_documents(docs, type_id=None, query="", status=None):
-    """Фильтр списка: вид документа, строка поиска, статус (или FILTER_VALID)."""
+def _doc_date(d, field_name):
+    if field_name == "end_date":
+        return d.end_date
+    return parse_date(getattr(d, field_name, None))
+
+
+def filter_documents(docs, type_id=None, query="", status=None,
+                     date_field=None, date_from=None, date_to=None, responsible=None):
+    """Фильтр списка: вид документа, строка поиска, статус (или FILTER_VALID),
+    период по одной из DATE_FIELDS (границы включительно), ответственный (без учёта регистра).
+
+    Документ без нужной даты в отбор по периоду не попадает.
+    """
     out = [d for d in docs if type_id is None or d.type_id == type_id]
+    if date_field and (date_from or date_to):
+        if date_field not in DATE_FIELDS:
+            raise ValueError(f"Неизвестное поле даты: {date_field}")
+        out = [d for d in out if _doc_date(d, date_field) is not None
+               and (date_from is None or _doc_date(d, date_field) >= date_from)
+               and (date_to is None or _doc_date(d, date_field) <= date_to)]
+    who = (responsible or "").strip().casefold()
+    if who:
+        out = [d for d in out if d.responsible.strip().casefold() == who]
     words = (query or "").casefold().split()
     if words:
         out = [d for d in out if all(w in d.search_text() for w in words)]
@@ -175,6 +229,53 @@ def reminders(docs, recent_days=30):
                      and d.days_left is not None and d.days_left >= -recent_days),
                     key=lambda d: d.days_left, reverse=True)
     return expiring, recent
+
+
+def effective_extension(links_in, today=None):
+    """Действующее продление: документ о продлении не в корзине, подписан и дата подписания наступила.
+
+    Если таких несколько, действует подписанное последним. Возвращает элемент links_in или None.
+    """
+    today = today or dt.date.today()
+    best, best_key = None, None
+    for x in links_in:
+        if x["kind"] != LINK_EXTEND or x["trashed"]:
+            continue
+        signed = parse_date(x["sign_date"])
+        if signed is None or signed > today:
+            continue
+        key = (signed, x["doc_id"])
+        if best_key is None or key > best_key:
+            best, best_key = x, key
+    return best
+
+
+def extension_text(x):
+    """«до 31.12.2027» или «бессрочно» для связи «продлевает»."""
+    return "бессрочно" if x["permanent"] else f"до {fmt_date(x['new_end'])}"
+
+
+def link_state(x, today=None):
+    """Почему связь «продлевает» пока не действует; пустая строка — действует."""
+    if x["trashed"]:
+        return "документ в корзине"
+    signed = parse_date(x["sign_date"])
+    if signed is None:
+        return "документ не подписан"
+    if signed > (today or dt.date.today()):
+        return f"вступит в силу {fmt_date(signed)}"
+    return ""
+
+
+def links_summary(d):
+    """Кратко о продлении и изменениях документа для таблицы и отчёта."""
+    parts = []
+    if d.extended_by:
+        parts.append(f"продлён {extension_text(d.extended_by)}: {d.extended_by['label']}")
+    amends = d.amended_by
+    if amends:
+        parts.append("изменён: " + ", ".join(x["label"] for x in amends))
+    return "; ".join(parts)
 
 
 @dataclass
@@ -244,6 +345,9 @@ class Registry:
         # Версия 2: корзина
         self._add_column("documents", "deleted_at", "TEXT")
         self._add_column("documents", "deleted_by", "TEXT")
+        # Версия 3: прежние версии файлов (таблица связей doc_links создаётся в SCHEMA)
+        self._add_column("files", "replaced_at", "TEXT")
+        self._add_column("files", "replaced_by", "TEXT")
         if version < SCHEMA_VERSION:
             self.con.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
@@ -391,14 +495,20 @@ class Registry:
 
     # ---------- документы: чтение ----------
     def compute(self, d, today=None, warn_days=None):
-        """Заполняет у документа status, end_date и days_left."""
+        """Заполняет у документа status, end_date, days_left, base_end_date и extended_by."""
+        sign = parse_date(d.sign_date)
+        ext = effective_extension(getattr(d, "links_in", []), today)
+        d.extended_by = ext
+        d.base_end_date = st.end_date(sign, d.term_days)
         d.status, d.end_date, d.days_left = st.compute_status(
-            sign_date=parse_date(d.sign_date),
+            sign_date=sign,
             term_days=d.term_days,
             cancelled=d.is_cancelled_mark,
             cancel_date=parse_date(d.cancel_date),
             warn_days=self.warn_days if warn_days is None else warn_days,
             today=today,
+            extended_to=parse_date(ext["new_end"]) if ext and not ext["permanent"] else None,
+            extended_permanent=bool(ext and ext["permanent"]),
         )
 
     def _load(self, where="", params=(), today=None):
@@ -429,6 +539,7 @@ class Registry:
         for r in self.con.execute(f_sql, ids):
             if r["doc_id"] in by_id:
                 by_id[r["doc_id"]].files.append(dict(r))
+        self._load_links(by_id, bool(where))
 
         # отменяющие документы: подпись и признак «в корзине»
         refs = {d.id: (d.label, d.in_trash) for d in docs}
@@ -451,6 +562,27 @@ class Registry:
                 d.cancelled_by_label = d.cancel_other
             self.compute(d, today=today, warn_days=warn)
         return docs
+
+    def _load_links(self, by_id, filtered):
+        """Заполняет links_out и links_in у загруженных документов."""
+        base = ("SELECT l.*, d.number, d.sign_date, d.deleted_at, COALESCE(t.name, '?') AS tn "
+                "FROM doc_links l JOIN documents d ON d.id = l.{other} "
+                "LEFT JOIN doc_types t ON t.id = d.type_id")
+        marks = ",".join("?" * len(by_id))
+        ids = list(by_id) if filtered else []
+        for side, other, attr in (("doc_id", "target_id", "links_out"), ("target_id", "doc_id", "links_in")):
+            sql = base.format(other=other)
+            if filtered:
+                sql += f" WHERE l.{side} IN ({marks})"
+            for r in self.con.execute(sql + " ORDER BY d.sign_date, l.doc_id", ids):
+                if r[side] not in by_id:
+                    continue
+                getattr(by_id[r[side]], attr).append({
+                    "doc_id": r["doc_id"], "target_id": r["target_id"], "kind": r["kind"],
+                    "new_end": r["new_end"], "permanent": bool(r["permanent"]),
+                    "label": doc_label(r["tn"], r["number"] or "", r["sign_date"]),
+                    "sign_date": r["sign_date"], "trashed": bool(r["deleted_at"]),
+                })
 
     def documents(self, today=None):
         """Действующие записи реестра (без корзины)."""
@@ -551,13 +683,45 @@ class Registry:
             r = self.con.execute("SELECT cancelled_by FROM documents WHERE id=?", (cur,)).fetchone()
             cur = r["cancelled_by"] if r else None
 
-    def save_document(self, doc_id, values, custom, changes_text=""):
+    def _normalize_links(self, doc_id, links):
+        """Проверяет связи документа: [{target_id, kind, new_end, permanent}]."""
+        out = {}
+        for x in links or []:
+            kind, target = x.get("kind"), x.get("target_id")
+            if kind not in LINK_KINDS:
+                raise RegistryError(f"Неизвестный вид связи: {kind}")
+            if not target or not self.con.execute("SELECT 1 FROM documents WHERE id=?", (target,)).fetchone():
+                raise RegistryError("Связанный документ не найден в реестре.")
+            if doc_id and target == doc_id:
+                raise RegistryError("Документ не может продлевать или изменять сам себя.")
+            new_end, permanent = None, False
+            if kind == LINK_EXTEND:
+                permanent = bool(x.get("permanent"))
+                if not permanent:
+                    d = parse_date(x.get("new_end"))
+                    if d is None:
+                        raise RegistryError("Укажите новую дату окончания срока или «бессрочно».")
+                    new_end = d.isoformat()
+            out[(target, kind)] = {"target_id": target, "kind": kind,
+                                   "new_end": new_end, "permanent": int(permanent)}
+        return list(out.values())
+
+    def links_of(self, doc_id):
+        """Связи, заданные в документе doc_id, в виде для save_document(links=…)."""
+        return [{"target_id": r["target_id"], "kind": r["kind"], "new_end": r["new_end"],
+                 "permanent": bool(r["permanent"])}
+                for r in self.con.execute("SELECT * FROM doc_links WHERE doc_id=? ORDER BY rowid", (doc_id,))]
+
+    def save_document(self, doc_id, values, custom, changes_text="", links=None):
         """values: dict по DOC_COLS; custom: {field_id: value}. Возвращает id.
+
+        links — список связей (продлевает/изменяет) взамен прежних; None — связи не менять.
 
         После сохранения документ защищается от изменений (locked=1).
         Всё записывается одной транзакцией: при ошибке база не меняется.
         """
         v = self._normalize(doc_id, values)
+        link_rows = None if links is None else self._normalize_links(doc_id, links)
         cols = self.DOC_COLS
         now = self.now()
         new_doc = False
@@ -572,24 +736,74 @@ class Registry:
                     raise RegistryError("Документ не найден: возможно, он уже удалён.")
                 self.log(doc_id, "Изменён", changes_text)
             else:
-                cur = self.con.execute(
-                    f"INSERT INTO documents({', '.join(cols)}, locked, created_at, updated_at) "
-                    f"VALUES ({', '.join('?' * len(cols))}, 1, ?, ?)",
-                    [v[c] for c in cols] + [now, now])
-                doc_id = cur.lastrowid
+                doc_id = self._insert_document(v, now)
                 new_doc = True
                 self.log(doc_id, "Создан", changes_text)
-            for fid, val in (custom or {}).items():
-                if val is None or str(val).strip() == "":
-                    self.con.execute("DELETE FROM custom_values WHERE doc_id=? AND field_id=?",
-                                     (doc_id, fid))
-                else:
+            self._write_custom(doc_id, custom)
+            if link_rows is not None:
+                self.con.execute("DELETE FROM doc_links WHERE doc_id=?", (doc_id,))
+                for x in link_rows:
                     self.con.execute(
-                        "INSERT OR REPLACE INTO custom_values(doc_id, field_id, value) VALUES (?,?,?)",
-                        (doc_id, fid, str(val).strip()))
+                        "INSERT INTO doc_links(doc_id, target_id, kind, new_end, permanent) VALUES (?,?,?,?,?)",
+                        (doc_id, x["target_id"], x["kind"], x["new_end"], x["permanent"]))
         if new_doc:
             self._clear_stale_folder(doc_id)
         return doc_id
+
+    def _insert_document(self, v, now):
+        cols = self.DOC_COLS
+        cur = self.con.execute(
+            f"INSERT INTO documents({', '.join(cols)}, locked, created_at, updated_at) "
+            f"VALUES ({', '.join('?' * len(cols))}, 1, ?, ?)",
+            [v[c] for c in cols] + [now, now])
+        return cur.lastrowid
+
+    def _write_custom(self, doc_id, custom):
+        for fid, val in (custom or {}).items():
+            if val is None or str(val).strip() == "":
+                self.con.execute("DELETE FROM custom_values WHERE doc_id=? AND field_id=?", (doc_id, fid))
+            else:
+                self.con.execute(
+                    "INSERT OR REPLACE INTO custom_values(doc_id, field_id, value) VALUES (?,?,?)",
+                    (doc_id, fid, str(val).strip()))
+
+    def import_documents(self, items, source=""):
+        """Загружает подготовленные документы одной транзакцией: либо все, либо ни одного.
+
+        items — [{"values": dict по DOC_COLS, где вместо type_id можно задать type_name,
+                  "custom": {field_id: value}, "row": номер строки в файле}].
+        Виды, которых ещё нет (type_name), создаются. Возвращает список id новых документов.
+        """
+        now = self.now()
+        ids = []
+        with self.con:
+            type_ids = {t["name"].casefold(): t["id"] for t in self.types()}
+            for item in items:
+                values = dict(item["values"])
+                name = (values.pop("type_name", None) or "").strip()
+                if name:
+                    tid = type_ids.get(name.casefold())
+                    if tid is None:
+                        mx = self.con.execute("SELECT COALESCE(MAX(sort),0)+1 FROM doc_types").fetchone()[0]
+                        tid = self.con.execute("INSERT INTO doc_types(name, sort) VALUES (?,?)",
+                                               (name, mx)).lastrowid
+                        type_ids[name.casefold()] = tid
+                    values["type_id"] = tid
+                try:
+                    v = self._normalize(None, values)
+                except RegistryError as e:
+                    row = item.get("row")
+                    raise RegistryError(f"Строка {row}: {e}" if row else str(e)) from None
+                doc_id = self._insert_document(v, now)
+                self._write_custom(doc_id, item.get("custom"))
+                where = f"из файла {source}" if source else "из файла"
+                if item.get("row"):
+                    where += f", строка {item['row']}"
+                self.log(doc_id, "Загружен из Excel", where)
+                ids.append(doc_id)
+        for doc_id in ids:
+            self._clear_stale_folder(doc_id)
+        return ids
 
     def _is_trashed(self, doc_id):
         r = self.con.execute("SELECT deleted_at FROM documents WHERE id=?", (doc_id,)).fetchone()
@@ -719,10 +933,25 @@ class Registry:
         what = {ROLE_SOURCE: "исходник", ROLE_SIGNED: "подписанный PDF"}.get(role, "приложение")
         try:
             with self.con:
+                old = []
+                if role in (ROLE_SOURCE, ROLE_SIGNED):
+                    # прежний исходник/PDF не удаляется, а становится прежней версией
+                    old = self.con.execute(
+                        "SELECT id, orig_name FROM files WHERE doc_id=? AND role=? AND replaced_at IS NULL",
+                        (doc_id, role)).fetchall()
+                    self.con.execute(
+                        "UPDATE files SET replaced_at=?, replaced_by=? "
+                        "WHERE doc_id=? AND role=? AND replaced_at IS NULL",
+                        (self.now(), current_user(), doc_id, role))
                 fid = self.con.execute(
                     "INSERT INTO files(doc_id, role, orig_name, stored_path, added_at, added_by) "
                     "VALUES (?,?,?,?,?,?)", (doc_id, role, name, rel, self.now(), current_user())).lastrowid
-                self.log(doc_id, "Файл добавлен", f"{what}: {name}")
+                if old:
+                    self.log(doc_id, "Файл заменён",
+                             f"{what}: {', '.join(r['orig_name'] for r in old)} → {name}; "
+                             "прежняя версия сохранена")
+                else:
+                    self.log(doc_id, "Файл добавлен", f"{what}: {name}")
         except Exception:
             try:
                 os.remove(target)
@@ -737,13 +966,28 @@ class Registry:
             return
         with self.con:
             self.con.execute("DELETE FROM files WHERE id=?", (file_id,))
-            self.log(r["doc_id"], "Файл удалён", r["orig_name"])
+            self.log(r["doc_id"], "Прежняя версия файла удалена" if r["replaced_at"] else "Файл удалён",
+                     r["orig_name"])
         path = self.abs_path(r)
         if self._inside_files(path):        # путь из чужой базы не должен указывать за пределы files/
             try:
                 os.remove(path)
             except OSError:
                 pass
+
+    def make_current(self, file_id):
+        """Делает прежнюю версию исходника/PDF текущей; текущий файл становится прежней версией."""
+        r = self.con.execute("SELECT * FROM files WHERE id=?", (file_id,)).fetchone()
+        if not r or not r["replaced_at"]:
+            raise RegistryError("Это не прежняя версия файла.")
+        if self._is_trashed(r["doc_id"]):
+            raise RegistryError("Документ в корзине. Сначала восстановите его.")
+        with self.con:
+            self.con.execute(
+                "UPDATE files SET replaced_at=?, replaced_by=? WHERE doc_id=? AND role=? AND replaced_at IS NULL",
+                (self.now(), current_user(), r["doc_id"], r["role"]))
+            self.con.execute("UPDATE files SET replaced_at=NULL, replaced_by=NULL WHERE id=?", (file_id,))
+            self.log(r["doc_id"], "Возвращена прежняя версия файла", r["orig_name"])
 
     # ---------- проверка файлов ----------
     def check_files(self):

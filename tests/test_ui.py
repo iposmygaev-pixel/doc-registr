@@ -368,3 +368,198 @@ def test_report_dialog_without_filter(qapp):
     from docreg.ui.report_dialog import ReportDialog
     dlg = ReportDialog(5, 5, "все виды")
     assert dlg.rb_all.isChecked() and not dlg.rb_shown.isEnabled() and not dlg.only_shown
+
+
+# ---------------------------------------------------------------- отбор по дате и ответственному
+def test_filter_bar(qapp, reg, type_ids, no_dialogs):
+    from PySide6.QtCore import QDate
+    t = type_ids["Приказ"]
+    reg.save_document(None, make_values(t, "П-1", "2026-01-15", responsible="Иванов"), {})
+    reg.save_document(None, make_values(t, "П-2", "2026-06-01", responsible="Петров"), {})
+    win = MainWindow(reg)
+    assert win.filter_bar.isHidden()
+    win.act_filter.setChecked(True)
+    assert not win.filter_bar.isHidden()
+    fb = win.filter_bar
+    assert [fb.resp_cb.itemText(i) for i in range(fb.resp_cb.count())][1:] == ["Иванов", "Петров"]
+
+    fb.from_chk.setChecked(True)
+    fb.from_de.setDate(QDate(2026, 3, 1))
+    assert _numbers(win) == ["П-2"]
+    assert "дата подписания с 01.03.2026" in win.shown_scope()
+    assert "отбор:" in win.statusBar().currentMessage()
+
+    fb.from_chk.setChecked(False)
+    fb.resp_cb.setEditText("иванов")
+    assert _numbers(win) == ["П-1"]
+    assert win.shown_scope().endswith("ответственный «иванов»")
+
+    win.act_filter.setChecked(False)          # скрытие сбрасывает отбор
+    assert not fb.is_active() and win.proxy.rowCount() == 2
+    win.close()
+
+
+# ---------------------------------------------------------------- версии файлов в карточке
+def test_dialog_replace_keeps_version(qapp, reg, type_ids, tmp_path, monkeypatch, no_dialogs):
+    from PySide6.QtWidgets import QFileDialog
+    v1, v2 = tmp_path / "v1.pdf", tmp_path / "v2.pdf"
+    v1.write_text("1")
+    v2.write_text("2")
+    doc_id = reg.save_document(None, make_values(type_ids["Приказ"], "П-1"), {})
+    reg.attach(doc_id, ROLE_SIGNED, str(v1))
+
+    dlg = DocDialog(reg, doc_id=doc_id)
+    assert dlg.versions_box.isHidden()
+    dlg.unlock.setChecked(True)
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", staticmethod(lambda *a, **k: (str(v2), "")))
+    dlg._pick(ROLE_SIGNED, "")
+    assert "v2.pdf" in dlg.slot_widgets[ROLE_SIGNED][0].text()
+    assert dlg.tabs.tabText(1) == "Файлы (1)"
+    dlg.save()
+    d = reg.document(doc_id)
+    assert d.file_of(ROLE_SIGNED)["orig_name"] == "v2.pdf"
+    assert [f["orig_name"] for f in d.versions()] == ["v1.pdf"]
+
+    dlg = DocDialog(reg, doc_id=doc_id)
+    assert not dlg.versions_box.isHidden() and dlg.versions_list.count() == 1
+    assert not dlg.b_ver_current.isEnabled()          # карточка защищена
+    dlg.unlock.setChecked(True)
+    dlg.versions_list.setCurrentRow(0)
+    assert dlg.b_ver_current.isEnabled()
+    dlg._make_version_current()
+    assert reg.document(doc_id).file_of(ROLE_SIGNED)["orig_name"] == "v1.pdf"
+    assert "v1.pdf" in dlg.slot_widgets[ROLE_SIGNED][0].text()
+    dlg.versions_list.setCurrentRow(0)
+    dlg._delete_version()
+    assert reg.document(doc_id).versions() == [] and dlg.versions_box.isHidden()
+
+
+# ---------------------------------------------------------------- связи: продление и изменения
+def test_link_dialog(qapp, reg, type_ids, no_dialogs):
+    from docreg.storage import LINK_AMEND, LINK_EXTEND
+    from docreg.ui.link_dialog import LinkDialog
+    t = type_ids["Приказ"]
+    a = reg.save_document(None, make_values(t, "Д-1", "2026-01-01", 180), {})
+    b = reg.save_document(None, make_values(t, "Д-2", "2026-01-01", 180), {})
+    dlg = LinkDialog(reg, doc_id=a)
+    assert [dlg.doc_cb.itemData(i) for i in range(dlg.doc_cb.count())] == [b]   # себя в списке нет
+    dlg._accept()
+    assert no_dialogs and dlg.result() != QDialog.Accepted                     # документ не выбран
+    dlg.doc_cb.setCurrentIndex(0)
+    dlg.permanent.setChecked(True)
+    assert not dlg.new_end.isEnabled()
+    assert dlg.link() == {"kind": LINK_EXTEND, "target_id": b, "new_end": None, "permanent": True}
+    dlg.kind_cb.setCurrentIndex(dlg.kind_cb.findData(LINK_AMEND))
+    assert dlg.end_row.isHidden()
+    assert dlg.link() == {"kind": LINK_AMEND, "target_id": b, "new_end": None, "permanent": False}
+    # Связь с документом в корзине остаётся выбранной.
+    reg.trash_document(b)
+    dlg = LinkDialog(reg, doc_id=a, link={"kind": LINK_EXTEND, "target_id": b,
+                                          "new_end": "2027-03-31", "permanent": False})
+    assert dlg.link()["target_id"] == b and dlg.link()["new_end"] == "2027-03-31"
+    assert "корзине" in dlg.doc_cb.currentText()
+
+
+def test_dialog_links_tab(qapp, reg, type_ids, monkeypatch, no_dialogs):
+    from docreg.storage import LINK_EXTEND
+    from docreg.ui import link_dialog
+    t = type_ids["Приказ"]
+    base = reg.save_document(None, make_values(t, "Д-1", "2026-01-01", 30), {})
+    link = {"kind": LINK_EXTEND, "target_id": base, "new_end": "2099-12-31", "permanent": False}
+    monkeypatch.setattr(link_dialog.LinkDialog, "exec", lambda self: QDialog.Accepted)
+    monkeypatch.setattr(link_dialog.LinkDialog, "link", lambda self: dict(link))
+
+    dlg = DocDialog(reg, type_id=t)
+    dlg.number.setText("ДС-1")
+    dlg._add_link()
+    assert dlg.links_table.rowCount() == 1 and "31.12.2099" in dlg.links_table.item(0, 2).text()
+    assert dlg.tabs.tabText(dlg.tabs.indexOf(dlg.links_tab)) == "Связи (1)"
+    dlg.save()
+    ext = next(d for d in reg.documents() if d.number == "ДС-1")
+    assert reg.links_of(ext.id) == [link]
+    assert "Связь добавлена" in reg.history(ext.id)[-1]["details"]
+
+    # В карточке продлённого документа — входящая связь, без права её менять.
+    dlg = DocDialog(reg, doc_id=base)
+    assert "ДС-1" in dlg.incoming_label.text() and not dlg.incoming_box.isHidden()
+    assert dlg.links_table.rowCount() == 0
+
+    # Удаление связи в карточке продления.
+    dlg = DocDialog(reg, doc_id=ext.id)
+    assert not dlg.b_link_add.isEnabled()          # карточка защищена
+    dlg.unlock.setChecked(True)
+    dlg.links_table.selectRow(0)
+    dlg._del_link()
+    dlg.save()
+    assert reg.links_of(ext.id) == []
+    assert "Связь удалена" in reg.history(ext.id)[0]["details"]
+
+
+def test_main_window_links_column(qapp, reg, type_ids, no_dialogs):
+    from docreg.storage import LINK_EXTEND
+    from docreg.ui.main_window import COL_END, COL_LINKS
+    t = type_ids["Приказ"]
+    base = reg.save_document(None, make_values(t, "Д-1", "2020-01-01", 30), {})
+    reg.save_document(None, make_values(t, "ДС-1", "2020-01-20"), {}, links=[
+        {"kind": LINK_EXTEND, "target_id": base, "new_end": "2099-12-31", "permanent": False}])
+    win = MainWindow(reg)
+    row = _numbers(win).index("Д-1")
+    assert "продлён до 31.12.2099" in win.proxy.index(row, COL_LINKS).data()
+    assert win.proxy.index(row, COL_END).data() == "31.12.2099"
+    assert "по сроку — до 31.01.2020" in win.proxy.index(row, COL_END).data(Qt.ToolTipRole)
+
+
+# ---------------------------------------------------------------- загрузка из Excel
+def test_import_dialog(qapp, reg, type_ids, tmp_path, monkeypatch, no_dialogs):
+    import datetime as dt
+
+    from openpyxl import Workbook
+
+    from docreg.ui.import_dialog import ImportDialog
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Договоры"
+    ws.append(["Список договоров"])
+    ws.append(["Рег. номер", "Дата", "Окончание", "Контрагент"])
+    ws.append(["Д-1", dt.datetime(2026, 1, 1), dt.datetime(2026, 12, 31), "ООО Ромашка"])
+    ws.append(["Д-2", "01.02.2026", None, "ИП Петров"])
+    ws.append(["", "01.02.2026", None, "без номера"])
+    wb.create_sheet("Пусто")
+    path = tmp_path / "договоры.xlsx"
+    wb.save(path)
+
+    dlg = ImportDialog(reg, str(path), default_type_id=None)
+    assert dlg.sheet_cb.currentData() == "Договоры" and dlg.header_sb.value() == 2
+    assert dlg.mapping() == ["number", "sign_date", "end_date", ""]
+    assert "ООО Ромашка" in dlg.map_table.item(3, 1).text()
+    assert not dlg.btn_load.isEnabled() and "вид по умолчанию" in dlg.problems.toPlainText()
+
+    dlg.type_cb.setCurrentIndex(dlg.type_cb.findText("Письмо"))
+    dlg.set_mapping(3, "subject")
+    assert dlg.btn_load.isEnabled() and "<b>2</b>" in dlg.summary.text()
+    assert "Строка 5: нет номера" in dlg.problems.toPlainText()
+    dlg.set_mapping(0, "subject")             # поле занято другим столбцом — там выбор снимается
+    assert dlg.mapping()[3] == "" and not dlg.btn_load.isEnabled()
+    dlg.set_mapping(0, "number")
+    dlg.set_mapping(3, "subject")
+
+    dlg.load()
+    assert dlg.result() == QDialog.Accepted and len(dlg.imported) == 2
+    assert os.path.basename(dlg.safety).startswith("before_excel_")
+    d1 = next(d for d in reg.documents() if d.number == "Д-1")
+    assert d1.type_name == "Письмо" and d1.subject == "ООО Ромашка" and d1.term_days == 364
+
+    # Повторная загрузка того же файла — номера уже есть, загружать нечего.
+    dlg = ImportDialog(reg, str(path), default_type_id=type_ids["Письмо"])
+    dlg.set_mapping(3, "subject")
+    assert not dlg.btn_load.isEnabled() and "уже есть в реестре" in dlg.problems.toPlainText()
+
+
+def test_main_window_load_excel_errors(qapp, reg, tmp_path, monkeypatch, no_dialogs):
+    from PySide6.QtWidgets import QFileDialog
+    bad = tmp_path / "old.xls"
+    bad.write_text("x")
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", staticmethod(lambda *a, **k: (str(bad), "")))
+    win = MainWindow(reg)
+    win.load_excel()
+    assert no_dialogs[-1][0] == "warning" and ".xlsx" in no_dialogs[-1][1]

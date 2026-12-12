@@ -22,11 +22,15 @@ DB_NAME = "registry.db"
 FILES_DIR = "files"
 ARCHIVE_PREFIX = "docreg_"
 SAFETY_PREFIX = "before_import_"
+EXCEL_SAFETY_PREFIX = "before_excel_"
 # 2 — база с корзиной (documents.deleted_at). Версия 1.1.1 и старше такой архив не принимает.
-ARCHIVE_FORMAT = 2
+# 3 — версии файлов (files.replaced_at) и связи doc_links. Версия 1.3.0 и старше такой архив не принимает:
+#     прежние версии файлов она показала бы как текущие.
+ARCHIVE_FORMAT = 3
 
 # Настройки, которые относятся к конкретному компьютеру и не переносятся при восстановлении
-LOCAL_SETTINGS = ("backup_dir", "backup_every_days", "backup_keep", "last_backup_at", "report_dir")
+LOCAL_SETTINGS = ("backup_dir", "backup_every_days", "backup_keep", "last_backup_at", "report_dir",
+                  "import_dir")
 
 DEFAULT_EVERY_DAYS = 7
 DEFAULT_KEEP = 10
@@ -143,6 +147,15 @@ def _check_db(db_path):
         raise ArchiveError("База в архиве повреждена или не является базой реестра.") from e
 
 
+def save_safety_copy(reg, prefix):
+    """Архив текущего состояния перед заменой или загрузкой данных; хранятся последние SAFETY_KEEP."""
+    os.makedirs(reg.backup_dir, exist_ok=True)
+    path = os.path.join(reg.backup_dir, archive_name(prefix=prefix + ARCHIVE_PREFIX))
+    export_archive(reg, path)
+    prune(reg.backup_dir, SAFETY_KEEP, prefix=prefix)
+    return path
+
+
 # ---------------------------------------------------------------- восстановление
 def import_archive(reg, path):
     """Заменяет текущие данные содержимым архива.
@@ -160,10 +173,7 @@ def import_archive(reg, path):
         manifest["documents"] = _check_db(new_db)
 
         local = {k: reg.setting(k) for k in LOCAL_SETTINGS}
-        os.makedirs(reg.backup_dir, exist_ok=True)
-        safety = os.path.join(reg.backup_dir, archive_name(prefix=SAFETY_PREFIX + ARCHIVE_PREFIX))
-        export_archive(reg, safety)
-        prune(reg.backup_dir, SAFETY_KEEP, prefix=SAFETY_PREFIX)
+        safety = save_safety_copy(reg, SAFETY_PREFIX)
 
         new_files = os.path.join(tmp_dir, FILES_DIR)
         if not os.path.isdir(new_files):

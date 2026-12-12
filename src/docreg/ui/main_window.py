@@ -12,13 +12,17 @@ from PySide6.QtWidgets import (
 )
 
 from .. import APP_NAME, __version__
-from .. import archive, report
+from .. import archive, importer, report
 from .. import status as st
 from ..formats import fmt_date, natural_key, parse_number
-from ..storage import FILTER_VALID, ROLE_ATTACH, ROLE_SIGNED, ROLE_SOURCE, filter_documents, reminders
+from ..storage import (
+    FILTER_VALID, ROLE_ATTACH, ROLE_SIGNED, ROLE_SOURCE, extension_text, filter_documents, links_summary,
+    reminders,
+)
 from .common import STATUS_COLORS, SortItem, open_path
 from .doc_dialog import DocDialog
 from .files_dialog import FilesCheckDialog
+from .filter_bar import FilterBar
 from .report_dialog import ReportDialog
 from .settings_dialog import SettingsDialog
 from .trash_dialog import TrashDialog
@@ -26,20 +30,25 @@ from .trash_dialog import TrashDialog
 
 # Номера базовых столбцов таблицы
 COL_TYPE, COL_NUMBER, COL_STATUS, COL_SIGN, COL_TERM, COL_END, COL_LEFT, COL_SUBJECT, \
-    COL_RESP, COL_SOURCE, COL_SIGNED, COL_ATTACH, COL_CANCEL = range(13)
+    COL_RESP, COL_SOURCE, COL_SIGNED, COL_ATTACH, COL_CANCEL, COL_LINKS = range(14)
 
 DEFAULT_WIDTHS = {"Вид": 140, "Номер": 90, "Статус": 105, "Дата подписания": 110, "Срок, дн.": 75,
                   "Действует до": 100, "Осталось дн.": 90, "Краткое содержание": 300,
                   "Ответственный": 140, "Исходник": 75, "PDF": 60, "Приложений": 85,
-                  "Отменён документом": 200, "Примечание": 220}
+                  "Отменён документом": 200, "Продлён / изменён": 220, "Примечание": 220}
 
 NO_VALUE_KEY = 10 ** 9      # ключ сортировки для пустых сроков/дат: в конце списка
+
+
+def _bold(font):
+    font.setBold(True)
+    return font
 
 
 class MainWindow(QMainWindow):
     BASE_COLS = ["Вид", "Номер", "Статус", "Дата подписания", "Срок, дн.", "Действует до",
                  "Осталось дн.", "Краткое содержание", "Ответственный", "Исходник", "PDF",
-                 "Приложений", "Отменён документом"]
+                 "Приложений", "Отменён документом", "Продлён / изменён"]
 
     def __init__(self, reg):
         super().__init__()
@@ -74,6 +83,11 @@ class MainWindow(QMainWindow):
             self.status_cb.addItem(s, s)
         self.status_cb.currentIndexChanged.connect(self.refresh)
         tb.addWidget(self.status_cb)
+        self.act_filter = QAction("Отбор по дате…", self)
+        self.act_filter.setCheckable(True)
+        self.act_filter.setToolTip("Отбор по периоду дат и по ответственному")
+        self.act_filter.toggled.connect(self._toggle_filter)
+        tb.addAction(self.act_filter)
         spacer = QWidget()
         spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         tb.addWidget(spacer)
@@ -116,6 +130,10 @@ class MainWindow(QMainWindow):
         hh.setContextMenuPolicy(Qt.CustomContextMenu)
         hh.customContextMenuRequested.connect(self._header_menu)
         hh.sectionResized.connect(lambda *_: self._save_widths_later())
+        self.filter_bar = FilterBar()
+        self.filter_bar.setVisible(False)
+        self.filter_bar.changed.connect(self.refresh)
+        v.addWidget(self.filter_bar)
         v.addWidget(self.view)
         splitter = QSplitter(Qt.Horizontal)
         splitter.addWidget(nav_box)
@@ -160,10 +178,14 @@ class MainWindow(QMainWindow):
                                        "Загрузить базу из zip-архива (текущие данные будут заменены)")
         self.act_report = self._action("Отчёт в Excel…", self.export_report, "Ctrl+R",
                                        "Сохранить реестр, сводку по статусам и сроки в файл Excel")
+        self.act_load_excel = self._action("Загрузить из Excel…", self.load_excel, None,
+                                           "Добавить в реестр документы из таблицы Excel или CSV")
 
         mb = self.menuBar()
         m = mb.addMenu("Файл")
         m.addAction(self.act_report)
+        m.addAction(self.act_load_excel)
+        m.addAction(self._action("Шаблон для загрузки из Excel…", self.save_import_template))
         m.addSeparator()
         m.addAction(self.act_export)
         m.addAction(self.act_import)
@@ -258,6 +280,7 @@ class MainWindow(QMainWindow):
             SortItem("есть" if sig else "—", 1 if sig else 0),
             SortItem(str(n_att) if n_att else "", n_att),
             SortItem(d.cancelled_by_label),
+            SortItem(links_summary(d)),
         ]
         row += [self._field_item(f["kind"], d.custom.get(f["id"])) for f in fields]
         row.append(SortItem(d.note.replace("\n", " ")))
@@ -268,6 +291,12 @@ class MainWindow(QMainWindow):
             row[COL_SIGNED].setToolTip(sig["orig_name"] + "\nДвойной щелчок — открыть")
         if d.subject:
             row[COL_SUBJECT].setToolTip(d.subject)
+        if d.extended_by:
+            base = f"по сроку — до {fmt_date(d.base_end_date)}\n" if d.base_end_date else ""
+            row[COL_END].setToolTip(f"{base}продлён {extension_text(d.extended_by)}: {d.extended_by['label']}")
+            row[COL_END].setFont(_bold(row[COL_END].font()))
+        if row[COL_LINKS].text():
+            row[COL_LINKS].setToolTip(row[COL_LINKS].text().replace("; ", "\n"))
         bg, fg = STATUS_COLORS[d.status]
         row[COL_STATUS].setBackground(QBrush(QColor(bg)))
         row[COL_STATUS].setForeground(QBrush(QColor(fg)))
@@ -291,7 +320,9 @@ class MainWindow(QMainWindow):
         all_docs = self.reg.documents()
         fields = self.reg.fields(all_types=True) if tid is None else self.reg.fields(tid)
         cols = self.BASE_COLS + [f["name"] for f in fields] + ["Примечание"]
-        docs = filter_documents(all_docs, tid, self.search.text(), self.status_cb.currentData())
+        self.filter_bar.set_responsibles(self.reg.responsibles())
+        docs = filter_documents(all_docs, tid, self.search.text(), self.status_cb.currentData(),
+                                **self.filter_bar.criteria())
 
         hh = self.view.horizontalHeader()
         sort_col, sort_ord = hh.sortIndicatorSection(), hh.sortIndicatorOrder()
@@ -328,7 +359,8 @@ class MainWindow(QMainWindow):
         cnt = {s: sum(1 for d in scope if d.status == s) for s in st.ALL_STATUSES}
         parts = [f"{s}: {cnt[s]}" for s in st.ALL_STATUSES if cnt[s]]
         shown = self.proxy.rowCount()
-        self.statusBar().showMessage(f"Показано {shown} из {len(scope)}   |   " + "   ".join(parts))
+        extra = f"   |   отбор: {self.filter_bar.describe()}" if self.filter_bar.is_active() else ""
+        self.statusBar().showMessage(f"Показано {shown} из {len(scope)}   |   " + "   ".join(parts) + extra)
 
     # ---------- настройки столбцов (скрытые, ширина) ----------
     def _col_settings(self):
@@ -544,7 +576,15 @@ class MainWindow(QMainWindow):
             parts.append(f"поиск «{self.search.text().strip()}»")
         if self.status_cb.currentData():
             parts.append(f"статус «{self.status_cb.currentText()}»")
+        if self.filter_bar.is_active():
+            parts.append(self.filter_bar.describe())
         return ", ".join(parts)
+
+    def _toggle_filter(self, on):
+        """Показать панель отбора; при скрытии отбор сбрасывается, чтобы не действовал незаметно."""
+        self.filter_bar.setVisible(on)
+        if not on and self.filter_bar.is_active():
+            self.filter_bar.reset()
 
     def export_report(self):
         shown = self.shown_documents()
@@ -576,6 +616,48 @@ class MainWindow(QMainWindow):
             open_path(path)
         else:
             self.statusBar().showMessage(f"Отчёт сохранён ({n} док.): {path}", 15000)
+
+    # ---------- загрузка из Excel ----------
+    def load_excel(self):
+        from .import_dialog import ImportDialog
+        folder = self.reg.setting("import_dir") or ""
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Загрузить документы из Excel", folder,
+            "Таблицы (*.xlsx *.xlsm *.csv);;Книга Excel (*.xlsx *.xlsm);;CSV (*.csv);;Все файлы (*.*)")
+        if not path:
+            return
+        self.reg.set_setting("import_dir", os.path.dirname(path))
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            dlg = ImportDialog(self.reg, path, self.current_type(), self)
+        except importer.ImportFileError as e:
+            QMessageBox.warning(self, "Загрузка из Excel", str(e))
+            return
+        finally:
+            QApplication.restoreOverrideCursor()
+        if not dlg.exec():
+            return
+        self.rebuild_tabs()
+        QMessageBox.information(
+            self, "Загрузка из Excel",
+            f"Загружено документов: {len(dlg.imported)}.\n\n"
+            f"Состояние до загрузки сохранено в:\n{dlg.safety}")
+
+    def save_import_template(self):
+        folder = self.reg.setting("import_dir") or ""
+        path, _ = QFileDialog.getSaveFileName(self, "Шаблон для загрузки",
+                                              os.path.join(folder, "Шаблон загрузки документов.xlsx"),
+                                              "Книга Excel (*.xlsx)")
+        if not path:
+            return
+        if not path.lower().endswith(".xlsx"):
+            path += ".xlsx"
+        try:
+            importer.write_template(self.reg, path)
+        except importer.ImportFileError as e:
+            QMessageBox.warning(self, "Шаблон", str(e))
+            return
+        open_path(path)
 
     # ---------- архивы ----------
     def export_archive(self):

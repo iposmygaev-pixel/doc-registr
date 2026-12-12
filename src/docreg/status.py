@@ -23,23 +23,28 @@ def end_date(sign_date, term_days):
 
 
 def compute_status(sign_date, term_days, cancelled=False, cancel_date=None,
-                   warn_days=14, today=None):
+                   warn_days=14, today=None, extended_to=None, extended_permanent=False):
     """Возвращает (статус, дата окончания, осталось дней).
 
-    sign_date, cancel_date — datetime.date или None;
+    sign_date, cancel_date, extended_to — datetime.date или None;
     term_days — число календарных дней или None (бессрочный);
     cancelled — указан отменяющий документ;
-    cancel_date в будущем ещё не делает документ отменённым.
+    cancel_date в будущем ещё не делает документ отменённым;
+    extended_to — новая дата окончания по действующему документу о продлении;
+    extended_permanent — документ продлён бессрочно.
     """
     today = today or dt.date.today()
-    end = end_date(sign_date, term_days)
+    if extended_permanent:
+        end = None
+    else:
+        end = extended_to or end_date(sign_date, term_days)
     left = (end - today).days if end else None
 
     if cancelled and (cancel_date is None or cancel_date <= today):
         status = STATUS_CANCELLED
     elif not sign_date:
         status = STATUS_DRAFT
-    elif not term_days:
+    elif end is None:
         status = STATUS_PERMANENT
     elif today > end:
         status = STATUS_EXPIRED

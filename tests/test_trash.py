@@ -235,7 +235,7 @@ def test_archive_keeps_trash_and_counts_active(reg, type_ids, tmp_path):
     reg.trash_document(gone)
     path = str(tmp_path / "a.zip")
     m = archive.export_archive(reg, path)
-    assert m["documents"] == 1 and m["format"] == archive.ARCHIVE_FORMAT == 2
+    assert m["documents"] == 1 and m["format"] == archive.ARCHIVE_FORMAT == 3
     other = Registry(data_dir=str(tmp_path / "other"))
     manifest, _ = archive.import_archive(other, path)
     assert manifest["documents"] == 1

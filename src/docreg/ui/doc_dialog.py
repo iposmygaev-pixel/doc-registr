@@ -1,4 +1,5 @@
 """Карточка документа: реквизиты, файлы, история, блокировка."""
+import html
 import os
 import sqlite3
 
@@ -12,7 +13,10 @@ from PySide6.QtWidgets import (
 
 from .. import status as st
 from ..formats import fmt_date, fmt_timestamp, format_number, parse_number
-from ..storage import ROLE_ATTACH, ROLE_SIGNED, ROLE_SOURCE, Doc, RegistryError
+from ..storage import (
+    LINK_EXTEND, LINK_KINDS, ROLE_ATTACH, ROLE_SIGNED, ROLE_SOURCE, Doc, RegistryError, extension_text,
+    link_state,
+)
 from .common import PDF_FILTER, STATUS_COLORS, WORD_FILTER, iso, make_date_edit, open_path, qdate
 
 
@@ -40,6 +44,7 @@ class DocDialog(QDialog):
         lay.addWidget(self.tabs)
         self._build_main(type_id)
         self._build_files()
+        self._build_links()
         self._build_history()
 
         bottom = QHBoxLayout()
@@ -266,6 +271,7 @@ class DocDialog(QDialog):
         self.term.setEnabled(not self.permanent.isChecked() and self._editable())
         self.cancel_date.setEnabled(self.has_cancel_date.isChecked() and self._editable())
         tmp = Doc({**self._values(), "id": 0, "locked": 0, "created_at": "", "updated_at": ""})
+        tmp.links_in = self.doc.links_in if self.doc else []
         self.reg.compute(tmp)
         bg, fg = STATUS_COLORS.get(tmp.status, ("#fff", "#000"))
         txt = f'<span style="background:{bg};color:{fg};font-weight:bold">&nbsp;{tmp.status}&nbsp;</span>'
@@ -274,6 +280,11 @@ class DocDialog(QDialog):
             if tmp.status != st.STATUS_CANCELLED:
                 left = tmp.days_left
                 txt += f" (осталось {left} дн.)" if left >= 0 else f" (просрочен на {-left} дн.)"
+        if tmp.extended_by:
+            txt += (f"<br>продлён {extension_text(tmp.extended_by)} документом "
+                    f"{html.escape(tmp.extended_by['label'])}")
+            if tmp.base_end_date:
+                txt += f" (по сроку — до {tmp.base_end_date:%d.%m.%Y})"
         self.calc_label.setText(txt)
 
     # ---------- вкладка «Файлы» ----------
@@ -321,6 +332,26 @@ class DocDialog(QDialog):
             h.addWidget(b_folder)
         v.addLayout(h)
         lay.addWidget(box)
+
+        # прежние версии исходника и PDF (сохраняются при замене файла)
+        self.versions_box = QGroupBox("Прежние версии исходника и PDF")
+        v = QVBoxLayout(self.versions_box)
+        self.versions_list = QListWidget()
+        self.versions_list.itemDoubleClicked.connect(lambda it: self._open_version())
+        self.versions_list.currentItemChanged.connect(lambda *_: self._apply_lock())
+        v.addWidget(self.versions_list)
+        h = QHBoxLayout()
+        self.b_ver_open = QPushButton("Открыть")
+        self.b_ver_current = QPushButton("Сделать текущей…")
+        self.b_ver_del = QPushButton("Удалить версию…")
+        self.b_ver_open.clicked.connect(self._open_version)
+        self.b_ver_current.clicked.connect(self._make_version_current)
+        self.b_ver_del.clicked.connect(self._delete_version)
+        for b in (self.b_ver_open, self.b_ver_current, self.b_ver_del):
+            h.addWidget(b)
+        h.addStretch()
+        v.addLayout(h)
+        lay.addWidget(self.versions_box)
         self.tabs.addTab(w, "Файлы")
         self._refresh_files()
 
@@ -328,7 +359,7 @@ class DocDialog(QDialog):
         """Файлы с учётом несохранённых изменений: [(key, role, name)]."""
         out = []
         if self.doc:
-            for f in self.doc.files:
+            for f in self.doc.current_files:
                 if f["id"] not in self.pending_remove:
                     out.append((("db", f["id"]), f["role"], f["orig_name"]))
         for i, (role, path) in enumerate(self.pending_add):
@@ -347,16 +378,28 @@ class DocDialog(QDialog):
                 it = QListWidgetItem(name)
                 it.setData(Qt.UserRole, key)
                 self.att_list.addItem(it)
-        self.tabs.setTabText(1, f"Файлы ({len(files)})")
+        n_shown = self.att_list.count() + sum(1 for r in self.slot_widgets if any(f[1] == r for f in files))
+        self.tabs.setTabText(1, f"Файлы ({n_shown})")
+
+        self.versions_list.clear()
+        titles = {ROLE_SOURCE: "Исходник", ROLE_SIGNED: "PDF"}
+        for f in (self.doc.versions() if self.doc else []):
+            it = QListWidgetItem(f"{titles.get(f['role'], f['role'])}: {f['orig_name']} — заменён "
+                                 f"{fmt_timestamp(f['replaced_at'])}, {f['replaced_by'] or '?'}")
+            it.setData(Qt.UserRole, f["id"])
+            self.versions_list.addItem(it)
+        self.versions_box.setVisible(self.versions_list.count() > 0)
+        self.versions_box.setTitle(f"Прежние версии исходника и PDF ({self.versions_list.count()})")
         self._apply_lock()
 
     def _pick(self, role, flt):
         path, _ = QFileDialog.getOpenFileName(self, "Выберите файл", "", flt)
         if not path:
             return
-        # старый файл этой роли заменяется
+        # ранее выбранный, но не сохранённый файл этой роли заменяется;
+        # сохранённый станет прежней версией при сохранении карточки
         for key, r, _ in self._current_files():
-            if r == role:
+            if r == role and key[0] == "new":
                 self._drop(key)
         self.pending_add = [p for p in self.pending_add if p[0]]
         self.pending_add.append((role, path))
@@ -402,6 +445,152 @@ class DocDialog(QDialog):
         if key:
             self._open_item(key)
 
+    def _selected_version(self):
+        it = self.versions_list.currentItem()
+        if not it or not self.doc:
+            return None
+        return next((f for f in self.doc.files if f["id"] == it.data(Qt.UserRole)), None)
+
+    def _open_version(self):
+        f = self._selected_version()
+        if f:
+            open_path(self.reg.abs_path(f))
+
+    def _reload_doc(self):
+        """Перечитать документ после действия, сохранённого сразу (версии файлов)."""
+        self.doc = self.reg.document(self.doc.id)
+        ids = {f["id"] for f in self.doc.files}
+        self.pending_remove = [x for x in self.pending_remove if x in ids]
+        self._refresh_files()
+
+    def _make_version_current(self):
+        f = self._selected_version()
+        if not f:
+            return
+        if QMessageBox.question(
+                self, "Прежняя версия",
+                f"Сделать «{f['orig_name']}» текущим файлом? Нынешний файл станет прежней версией.\n"
+                "Изменение сохраняется сразу.") != QMessageBox.Yes:
+            return
+        try:
+            self.reg.make_current(f["id"])
+        except RegistryError as e:
+            QMessageBox.warning(self, "Прежняя версия", str(e))
+        self._reload_doc()
+
+    def _delete_version(self):
+        f = self._selected_version()
+        if not f:
+            return
+        if QMessageBox.question(
+                self, "Удалить версию",
+                f"Удалить прежнюю версию «{f['orig_name']}» насовсем? Это нельзя отменить.\n"
+                "Изменение сохраняется сразу.") != QMessageBox.Yes:
+            return
+        self.reg.remove_file(f["id"])
+        self._reload_doc()
+
+    # ---------- вкладка «Связи» ----------
+    def _build_links(self):
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        box = QGroupBox("Этот документ продлевает или изменяет")
+        v = QVBoxLayout(box)
+        self.links = self.reg.links_of(self.doc.id) if self.doc else []
+        self._links_initial = [dict(x) for x in self.links]
+        self.links_table = QTableWidget(0, 3)
+        self.links_table.setHorizontalHeaderLabels(["Связь", "Документ", "Новый срок"])
+        self.links_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.links_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.links_table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.links_table.verticalHeader().hide()
+        self.links_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        self.links_table.doubleClicked.connect(lambda *_: self._edit_link())
+        self.links_table.itemSelectionChanged.connect(self._apply_lock)
+        v.addWidget(self.links_table)
+        h = QHBoxLayout()
+        self.b_link_add = QPushButton("Добавить…")
+        self.b_link_edit = QPushButton("Изменить…")
+        self.b_link_del = QPushButton("Удалить")
+        self.b_link_add.clicked.connect(self._add_link)
+        self.b_link_edit.clicked.connect(self._edit_link)
+        self.b_link_del.clicked.connect(self._del_link)
+        for b in (self.b_link_add, self.b_link_edit, self.b_link_del):
+            h.addWidget(b)
+        h.addStretch()
+        v.addLayout(h)
+        v.addWidget(QLabel("Например, приказ о продлении срока действия другого приказа. "
+                           "Изменения сохраняются кнопкой «Сохранить»."))
+        lay.addWidget(box)
+
+        self.incoming_box = QGroupBox("Этот документ продлён или изменён")
+        iv = QVBoxLayout(self.incoming_box)
+        self.incoming_label = QLabel()
+        self.incoming_label.setWordWrap(True)
+        self.incoming_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        iv.addWidget(self.incoming_label)
+        lay.addWidget(self.incoming_box)
+        lay.addStretch()
+        self.links_tab = w
+        self.tabs.addTab(w, "Связи")
+        self._refresh_links()
+
+    def _target_label(self, tid):
+        d = self.reg.document(tid)
+        if d is None:
+            return f"документ #{tid}"
+        return d.label + (" (в корзине)" if d.in_trash else "")
+
+    def _refresh_links(self):
+        self.links_table.setRowCount(len(self.links))
+        for i, x in enumerate(self.links):
+            term = extension_text(x) if x["kind"] == LINK_EXTEND else ""
+            for j, val in enumerate((LINK_KINDS[x["kind"]], self._target_label(x["target_id"]), term)):
+                self.links_table.setItem(i, j, QTableWidgetItem(val))
+        self.links_table.resizeColumnToContents(0)
+        lines = []
+        for x in (self.doc.links_in if self.doc else []):
+            if x["kind"] == LINK_EXTEND:
+                state = link_state(x)
+                line = f"Продлён {extension_text(x)} документом {x['label']}"
+                if state:
+                    line += f" — не действует: {state}"
+                elif self.doc.extended_by and self.doc.extended_by["doc_id"] != x["doc_id"]:
+                    line += " — заменено более поздним продлением"
+            else:
+                line = f"Изменён документом {x['label']}" + (" (в корзине)" if x["trashed"] else "")
+            lines.append(line)
+        self.incoming_label.setText("\n".join(lines))
+        self.incoming_box.setVisible(bool(lines))
+        self.tabs.setTabText(self.tabs.indexOf(self.links_tab),
+                             f"Связи ({len(self.links) + len(lines)})" if self.links or lines else "Связи")
+        self._apply_lock()
+
+    def _add_link(self):
+        from .link_dialog import LinkDialog
+        dlg = LinkDialog(self.reg, self.doc.id if self.doc else None, parent=self)
+        if dlg.exec():
+            new = dlg.link()
+            self.links = [x for x in self.links
+                          if (x["target_id"], x["kind"]) != (new["target_id"], new["kind"])] + [new]
+            self._refresh_links()
+
+    def _edit_link(self):
+        r = self.links_table.currentRow()
+        if r < 0 or not self._editable():
+            return
+        from .link_dialog import LinkDialog
+        dlg = LinkDialog(self.reg, self.doc.id if self.doc else None, self.links[r], parent=self)
+        if dlg.exec():
+            self.links[r] = dlg.link()
+            self._refresh_links()
+
+    def _del_link(self):
+        r = self.links_table.currentRow()
+        if r >= 0:
+            del self.links[r]
+            self._refresh_links()
+
     # ---------- вкладка «История» ----------
     def _build_history(self):
         t = QTableWidget(0, 4)
@@ -438,6 +627,14 @@ class DocDialog(QDialog):
             wdg.setEnabled(ed)
         for wdg in self.custom_widgets.values():
             wdg.setEnabled(ed)
+        has_link = self.links_table.currentRow() >= 0
+        self.b_link_add.setEnabled(ed)
+        self.b_link_edit.setEnabled(ed and has_link)
+        self.b_link_del.setEnabled(ed and has_link)
+        has_ver = self.versions_list.currentItem() is not None
+        self.b_ver_open.setEnabled(has_ver)
+        self.b_ver_current.setEnabled(ed and has_ver and bool(self.doc))
+        self.b_ver_del.setEnabled(ed and has_ver and bool(self.doc))
         for lbl, b_add, b_open, b_del in self.slot_widgets.values():
             b_add.setEnabled(ed)
             b_del.setEnabled(ed and lbl.property("key") is not None)
@@ -459,7 +656,7 @@ class DocDialog(QDialog):
 
     def _describe_changes(self, vals, custom):
         if not self.doc:
-            return f"{self.type_cb.currentText()} № {vals['number']}"
+            return "; ".join([f"{self.type_cb.currentText()} № {vals['number']}"] + self._describe_links())
         names = {"type_id": "Вид", "number": "Номер", "sign_date": "Дата подписания",
                  "term_days": "Срок", "subject": "Содержание", "responsible": "Ответственный",
                  "note": "Примечание", "cancelled_by": "Отменён документом",
@@ -487,7 +684,22 @@ class DocDialog(QDialog):
             old = self.doc.custom.get(fid) or ""
             if old != (v or ""):
                 parts.append(f"{fnames.get(fid, fid)}: {old or '—'} → {v or '—'}")
+        parts += self._describe_links()
         return "; ".join(parts)
+
+    def _describe_links(self):
+        def text(x):
+            s = f"{LINK_KINDS[x['kind']].lower()} {self._target_label(x['target_id'])}"
+            return s + (f" {extension_text(x)}" if x["kind"] == LINK_EXTEND else "")
+
+        def key(x):
+            return (x["target_id"], x["kind"], x.get("new_end"), bool(x.get("permanent")))
+
+        old = {key(x): x for x in self._links_initial}
+        new = {key(x): x for x in self.links}
+        out = [f"Связь добавлена: {text(x)}" for k, x in new.items() if k not in old]
+        out += [f"Связь удалена: {text(x)}" for k, x in old.items() if k not in new]
+        return out
 
     def save(self):
         vals = self._values()
@@ -505,7 +717,8 @@ class DocDialog(QDialog):
         custom = self._custom_values()
         changes = self._describe_changes(vals, custom)
         try:
-            doc_id = self.reg.save_document(self.doc.id if self.doc else None, vals, custom, changes)
+            doc_id = self.reg.save_document(self.doc.id if self.doc else None, vals, custom, changes,
+                                            links=self.links)
         except RegistryError as e:
             QMessageBox.warning(self, "Сохранение", str(e))
             return

@@ -12,12 +12,16 @@
 |---|---|
 | `docreg/formats.py` | Даты, числа, ключ «естественной» сортировки номеров, пути с «/». Без Qt |
 | `docreg/status.py` | Чистые функции расчёта статуса и даты окончания. Не зависят от Qt и базы, полностью покрыты тестами |
-| `docreg/storage.py` | Класс `Registry`: схема БД и миграции, проверка данных (`RegistryError`), документы, виды, свои поля, файлы, история, настройки, ежедневная копия базы. Класс `Doc`: запись документа и вычисляемые поля. Функции `filter_documents` (поиск и фильтр таблицы) и `reminders` (напоминание) |
+| `docreg/storage.py` | Класс `Registry`: схема БД и миграции, проверка данных (`RegistryError`), документы, виды, свои поля, файлы, история, настройки, ежедневная копия базы. Класс `Doc`: запись документа и вычисляемые поля. Функции `filter_documents` (поиск, фильтр, отбор по дате и ответственному), `reminders` (напоминание), `effective_extension` и `links_summary` (продление) |
 | `docreg/report.py` | Отчёт в Excel (`openpyxl`): `build_report(reg, path, docs=None, scope=…)`, листы «Реестр», «Сводка», «Сроки». Не зависит от Qt |
+| `docreg/importer.py` | Загрузка из Excel/CSV: `read_table`, `find_header_row`, `guess_mapping`, разбор дат и сроков, `prepare` → `Plan` (что загрузить, какие строки пропущены), `write_template`. Не зависит от Qt |
 | `docreg/archive.py` | Архивы: `export_archive`, `read_manifest`, `import_archive`, автоматические копии (`backup_due`, `run_backup`, `prune`). Не зависит от Qt |
 | `docreg/ui/common.py` | Цвета статусов, работа с датами Qt, открытие файлов системой |
 | `docreg/ui/main_window.py` | `MainWindow`: список видов документов слева (`QListWidget` в `QSplitter`), таблица (`QStandardItemModel` + `QSortFilterProxyModel`), поиск, фильтр, меню столбцов, напоминание |
-| `docreg/ui/doc_dialog.py` | `DocDialog`: карточка с вкладками «Документ», «Файлы», «История», блокировка, описание изменений для истории |
+| `docreg/ui/doc_dialog.py` | `DocDialog`: карточка с вкладками «Документ», «Файлы» (с прежними версиями), «Связи», «История», блокировка, описание изменений для истории |
+| `docreg/ui/link_dialog.py` | `LinkDialog`: связь «продлевает срок» / «вносит изменения» с другим документом |
+| `docreg/ui/filter_bar.py` | `FilterBar`: строка отбора по дате и ответственному над таблицей |
+| `docreg/ui/import_dialog.py` | `ImportDialog`: лист, строка заголовков, сопоставление столбцов, проверка и загрузка из Excel |
 | `docreg/ui/settings_dialog.py` | `SettingsDialog`: общие настройки (в т.ч. срок хранения в корзине), виды документов, свои поля, резервные копии |
 | `docreg/ui/report_dialog.py` | `ReportDialog`: все документы или только показанные в таблице, открыть файл после сохранения |
 | `docreg/ui/trash_dialog.py` | `TrashDialog`: документы в корзине (восстановить, удалить навсегда, очистить) и журнал удалений |
@@ -51,8 +55,11 @@ documents(id, type_id, number, sign_date, term_days NULL,
           locked, created_at, updated_at,
           deleted_at NULL, deleted_by NULL)     — deleted_at задан = документ в корзине
 custom_values(doc_id, field_id, value)       — значения своих полей
-files(id, doc_id, role, orig_name, stored_path, added_at, added_by)
-                                             — role: source | signed | attachment
+files(id, doc_id, role, orig_name, stored_path, added_at, added_by,
+      replaced_at NULL, replaced_by NULL)    — role: source | signed | attachment;
+                                               replaced_at задан = прежняя версия
+doc_links(doc_id, target_id, kind, new_end, permanent)
+                                             — doc_id продлевает (extend) или изменяет (amend) target_id
 history(id, doc_id, ts, user, action, details)
 deletion_log(id, ts, user, doc_label, details) — документы, удалённые навсегда
 ```
@@ -60,7 +67,7 @@ deletion_log(id, ts, user, doc_label, details) — документы, удал�
 - Даты хранятся как текст ISO (`YYYY-MM-DD`).
 - `kind` у своего поля: `text`, `number`, `date` или `check`.
 - `stored_path` хранится относительно `data/` и всегда с «/», поэтому папку можно переносить между Windows и Mac. `abs_path()` понимает и «\\» из старых баз.
-- Версия схемы — `PRAGMA user_version` (`SCHEMA_VERSION`). Миграции — в `Registry._migrate()`. Версия 1: замена «\\» на «/» в `files.stored_path`. Версия 2: столбцы корзины `documents.deleted_at`, `deleted_by` (`_add_column` с проверкой наличия).
+- Версия схемы — `PRAGMA user_version` (`SCHEMA_VERSION`). Миграции — в `Registry._migrate()`. Версия 1: замена «\\» на «/» в `files.stored_path`. Версия 2: столбцы корзины `documents.deleted_at`, `deleted_by` (`_add_column` с проверкой наличия). Версия 3: `files.replaced_at`, `replaced_by` и таблица `doc_links` (создаётся `CREATE TABLE IF NOT EXISTS`).
 - Внешние ключи включены (`PRAGMA foreign_keys = ON`). При удалении документа удаляются его файлы, история и значения полей, а ссылки «отменён документом» на него обнуляются.
 
 ## Отчёт в Excel
@@ -96,12 +103,36 @@ deletion_log(id, ts, user, doc_label, details) — документы, удал�
 
 `Registry.attach()` копирует файл в `data/files/<doc_id>/` с префиксом `исходник_` или `подписан_` (у приложений префикса нет). При совпадении имён добавляет ` (2)`, ` (3)` и так далее. В карточке нового документа файлы до сохранения хранятся в списке `pending_add` и копируются только после записи документа.
 
+## Версии файлов
+
+- `attach()` для ролей `source` и `signed` в той же транзакции отмечает прежний текущий файл этой роли `replaced_at`/`replaced_by`. Файл на диске остаётся.
+- `Doc.current_files`, `Doc.file_of()` — только текущие файлы; `Doc.versions(role)` — прежние, новые первыми.
+- `make_current(file_id)` меняет местами версию и текущий файл; `remove_file()` удаляет и версии. Проверка файлов и архивы учитывают версии как обычные файлы.
+
+## Связи и продление
+
+- `save_document(..., links=[…])` заменяет связи документа в той же транзакции (`links=None` — не трогать). `_normalize_links` проверяет вид связи, наличие документа, что это не сам документ, новую дату или «бессрочно»; повтор (документ, вид) схлопывается.
+- `_load()` заполняет `Doc.links_out` (что задаёт документ) и `Doc.links_in` (кем продлён/изменён) с подписью, датой подписания и признаком корзины второго документа.
+- `effective_extension(links_in, today)`: продление действует, если продлевающий документ не в корзине, подписан и дата подписания не позже сегодня; из нескольких — с самой поздней датой подписания (при равенстве — с большим id).
+- `compute()` передаёт продление в `compute_status(extended_to=…, extended_permanent=…)`, сохраняет `Doc.base_end_date` (срок без продления) и `Doc.extended_by`. Отмена важнее продления.
+- При окончательном удалении документа его связи удаляются каскадом.
+
+## Загрузка из Excel
+
+- `read_table()` читает `.xlsx/.xlsm` (`openpyxl`, `read_only`, `data_only`) или `.csv` (UTF-8 или cp1251, разделитель `;`, `,` или табуляция). Пустые строки в конце и пустые столбцы справа отбрасываются.
+- `find_header_row()` ищет в первых 15 строках строку, где узнаются хотя бы два заголовка (`SYNONYMS`, названия своих полей). `guess_mapping()` даёт каждому полю не больше одного столбца.
+- `prepare()` ничего не пишет: возвращает `Plan(items, problems, new_types)`. Строка пропускается без номера, с непонятной датой или сроком, с датой окончания не позже подписания, при дубле номера (в реестре или в файле, если включено). Непонятное значение своего поля — замечание, строка загружается.
+- `Registry.import_documents(items, source)` пишет всё одной транзакцией, создаёт новые виды, проверяет каждую строку `_normalize` и пишет в историю «Загружен из Excel» с файлом и строкой. Ошибка в любой строке откатывает всё.
+- Перед загрузкой `archive.save_safety_copy(reg, "before_excel_")` — архив текущего состояния (хранятся последние 5).
+
 ## Статус
 
 `status.compute_status()` применяет условия по порядку:
+Дата окончания — из действующего продления (`extended_to`, `extended_permanent`), иначе дата подписания + срок.
+
 1. отменён, и дата отмены пустая или уже наступила → **Отменён**;
 2. нет даты подписания → **Не подписан**;
-3. нет срока → **Бессрочный**;
+3. нет даты окончания (нет срока или продлён бессрочно) → **Бессрочный**;
 4. сегодня позже даты окончания → **Истёк**;
 5. осталось дней не больше, чем `warn_days` → **Истекает**;
 6. иначе → **Действует**.
