@@ -290,3 +290,34 @@ def test_prune_only_own_prefix(tmp_path):
     assert sorted(os.listdir(tmp_path)) == sorted(
         ["docreg_2000-01-02_000000.zip", "before_import_docreg_2000-01-01_000000.zip", "моё.zip"])
     assert archive.prune(str(tmp_path / "нет"), 1) == []
+
+
+def test_archive_with_newer_database_is_refused(reg, type_ids, tmp_path):
+    import sqlite3
+    import zipfile
+    from docreg.storage import SCHEMA_VERSION
+    reg.save_document(None, make_values(type_ids["Приказ"], "П-1"), {})
+    path = str(tmp_path / "a.zip")
+    archive.export_archive(reg, path)
+    db = tmp_path / "registry.db"
+    with zipfile.ZipFile(path) as z:
+        db.write_bytes(z.read("registry.db"))
+        manifest = z.read("manifest.json")
+    con = sqlite3.connect(db)
+    con.execute(f"PRAGMA user_version = {SCHEMA_VERSION + 1}")
+    con.commit()
+    con.close()
+    newer = str(tmp_path / "newer.zip")
+    with zipfile.ZipFile(newer, "w") as z:
+        z.write(db, "registry.db")
+        z.writestr("manifest.json", manifest)
+    with pytest.raises(archive.ArchiveError, match="более новой версией"):
+        archive.import_archive(reg, newer)
+    assert [d.number for d in reg.documents()] == ["П-1"]     # данные не тронуты, база открыта
+
+
+def test_safety_copy_goes_to_backup_folder(reg, tmp_path):
+    folder = tmp_path / "архивы"
+    reg.set_setting("backup_dir", str(folder))
+    path = archive.save_safety_copy(reg, archive.EXCEL_SAFETY_PREFIX)
+    assert os.path.dirname(path) == str(folder)

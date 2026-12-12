@@ -3,7 +3,7 @@ import os
 
 from PySide6.QtCore import QDate, Qt, QUrl
 from PySide6.QtGui import QDesktopServices, QStandardItem
-from PySide6.QtWidgets import QDateEdit, QMessageBox
+from PySide6.QtWidgets import QAbstractItemView, QDateEdit, QHeaderView, QMessageBox, QTableWidget
 
 from .. import status as st
 from ..formats import parse_date
@@ -44,6 +44,20 @@ def make_date_edit():
     w.setDisplayFormat(DATE_FMT)
     w.setDate(QDate.currentDate())
     return w
+
+
+def make_table(headers, stretch_col, multi_select=False):
+    """Таблица только для чтения: выделение строками, столбец stretch_col занимает остаток ширины."""
+    t = QTableWidget(0, len(headers))
+    t.setHorizontalHeaderLabels(headers)
+    t.setEditTriggers(QAbstractItemView.NoEditTriggers)
+    t.setSelectionBehavior(QAbstractItemView.SelectRows)
+    if multi_select:
+        t.setSelectionMode(QAbstractItemView.ExtendedSelection)
+    t.verticalHeader().hide()
+    t.setWordWrap(False)
+    t.horizontalHeader().setSectionResizeMode(stretch_col, QHeaderView.Stretch)
+    return t
 
 
 class SortItem(QStandardItem):

@@ -16,8 +16,8 @@ from .. import archive, importer, report
 from .. import status as st
 from ..formats import fmt_date, natural_key, parse_number
 from ..storage import (
-    FILTER_VALID, ROLE_ATTACH, ROLE_SIGNED, ROLE_SOURCE, extension_text, filter_documents, links_summary,
-    reminders,
+    FILTER_VALID, ROLE_ATTACH, ROLE_SIGNED, ROLE_SOURCE, custom_text, extension_text, filter_documents,
+    links_summary, reminders,
 )
 from .common import STATUS_COLORS, SortItem, open_path
 from .doc_dialog import DocDialog
@@ -255,14 +255,13 @@ class MainWindow(QMainWindow):
     @staticmethod
     def _field_item(kind, val):
         val = val or ""
-        if kind == "date":
-            return SortItem(fmt_date(val), val)
+        text = custom_text(kind, val)
         if kind == "check":
-            return SortItem("да" if val else "", 1 if val else 0)
+            return SortItem(text, 1 if text else 0)
         if kind == "number":
             num = parse_number(val)
-            return SortItem(val, num if num is not None else -1e18)
-        return SortItem(val)
+            return SortItem(text, num if num is not None else -1e18)
+        return SortItem(text, val)
 
     def _make_row(self, d, fields):
         src, sig = d.file_of(ROLE_SOURCE), d.file_of(ROLE_SIGNED)
@@ -495,13 +494,15 @@ class MainWindow(QMainWindow):
     def open_trash(self):
         dlg = TrashDialog(self.reg, self)
         dlg.exec()
-        self.refresh()
+        if dlg.changed:
+            self.refresh()
 
     def check_files(self):
         dlg = FilesCheckDialog(self.reg, self)
         dlg.exec()
         self._show_files_warning(dlg.result_check)
-        self.refresh()
+        if dlg.changed:
+            self.refresh()
 
     def _show_files_warning(self, chk):
         n = len(chk.missing) if chk else 0

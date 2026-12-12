@@ -222,3 +222,24 @@ def test_template(reg, tmp_path):
     fields = reg.fields(all_types=True)
     mapping = im.guess_mapping(rows[0], fields)
     assert all(mapping) and len(mapping) == len(im.TEMPLATE_COLS) + 1
+
+
+def test_skipped_row_does_not_block_same_number(reg, type_ids):
+    """Строка с ошибкой не «занимает» номер: следующая строка с тем же номером загружается."""
+    rows = [["Номер", "Дата подписания"], ["П-1", "32.01.2026"], ["П-1", "01.02.2026"]]
+    plan = im.prepare(reg, rows, 0, ["number", "sign_date"], default_type_id=type_ids["Приказ"])
+    assert [it["row"] for it in plan.items] == [3]
+
+
+def test_field_of_other_type_is_not_loaded(reg, type_ids):
+    fid = reg.save_field(None, "Контрагент", "text", type_ids["Письмо"])
+    rows = [["Вид", "Номер", "Контрагент"], ["Приказ", "П-1", "ООО Ромашка"], ["Письмо", "ПС-1", "ИП Петров"]]
+    plan = im.prepare(reg, rows, 0, ["type", "number", f"custom:{fid}"])
+    assert [it["custom"] for it in plan.items] == [{}, {fid: "ИП Петров"}]
+    assert "не относится к виду «Приказ»" in str(plan.warnings[0])
+
+
+@pytest.mark.parametrize("value", [5, 100, 3000000])
+def test_small_numbers_are_not_dates(value):
+    with pytest.raises(ValueError):
+        im.to_date(value)

@@ -15,7 +15,7 @@ from .. import status as st
 from ..formats import fmt_date, fmt_timestamp, format_number, parse_number
 from ..storage import (
     LINK_EXTEND, LINK_KINDS, ROLE_ATTACH, ROLE_SIGNED, ROLE_SOURCE, Doc, RegistryError, extension_text,
-    field_options, link_state,
+    custom_text, field_options, link_state,
 )
 from .common import PDF_FILTER, STATUS_COLORS, WORD_EXTS, WORD_FILTER, iso, make_date_edit, open_path, qdate
 
@@ -336,6 +336,9 @@ class DocDialog(QDialog):
         self.cancel_date.setEnabled(self.has_cancel_date.isChecked() and self._editable())
         tmp = Doc({**self._values(), "id": 0, "locked": 0, "created_at": "", "updated_at": ""})
         tmp.links_in = self.doc.links_in if self.doc else []
+        if self.doc and tmp.cancelled_by == self.doc.cancelled_by:
+            # в списке можно выбрать только документы не из корзины; в корзине может быть лишь прежний
+            tmp.cancel_ref_active = self.doc.cancel_ref_active
         self.reg.compute(tmp)
         bg, fg = STATUS_COLORS.get(tmp.status, ("#fff", "#000"))
         txt = f'<span style="background:{bg};color:{fg};font-weight:bold">&nbsp;{tmp.status}&nbsp;</span>'
@@ -817,11 +820,20 @@ class DocDialog(QDialog):
             old = getattr(self.doc, k)
             if (old or None) != (vals[k] or None):
                 parts.append(f"{label}: {show(k, old)} → {show(k, vals[k])}")
-        fnames = {f["id"]: f["name"] for f in self.reg.fields(all_types=True)}
-        for fid, v in custom.items():
+        fields = {f["id"]: f for f in self.reg.fields(all_types=True)}
+
+        def show_custom(fid, v):
+            f = fields.get(fid)
+            return custom_text(f["kind"] if f else "text", v) or "—"
+
+        # поля, которых у нового вида нет, при сохранении очищаются
+        dropped = {fid: "" for fid, f in fields.items()
+                   if f["type_id"] is not None and f["type_id"] != vals["type_id"]}
+        for fid, v in {**dropped, **custom}.items():
             old = self.doc.custom.get(fid) or ""
             if old != (v or ""):
-                parts.append(f"{fnames.get(fid, fid)}: {old or '—'} → {v or '—'}")
+                name = fields[fid]["name"] if fid in fields else f"поле #{fid}"
+                parts.append(f"{name}: {show_custom(fid, old)} → {show_custom(fid, v)}")
         parts += self._describe_links()
         return "; ".join(parts)
 

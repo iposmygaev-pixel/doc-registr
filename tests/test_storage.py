@@ -1,5 +1,7 @@
 import os
 
+import pytest
+
 from docreg import status as st
 from docreg.storage import ROLE_ATTACH, ROLE_SIGNED, ROLE_SOURCE
 
@@ -82,3 +84,33 @@ def test_daily_backup(tmp_path):
     Registry(data_dir=str(data)).con.close()
     Registry(data_dir=str(data)).con.close()
     assert len(os.listdir(data / "backup")) == 1
+
+
+def test_field_names_are_unique(reg, type_ids):
+    from docreg.storage import RegistryError
+    fid = reg.save_field(None, "Сумма", "number", None)
+    with pytest.raises(RegistryError, match="уже есть"):
+        reg.save_field(None, " сумма ", "text", type_ids["Приказ"])
+    reg.save_field(fid, "Сумма", "text", None)          # то же поле можно сохранить под своим именем
+
+
+def test_newer_database_is_not_opened(tmp_path):
+    import sqlite3
+    from docreg.storage import SCHEMA_VERSION, Registry, RegistryError
+    data = tmp_path / "data"
+    Registry(data_dir=str(data)).close()
+    con = sqlite3.connect(data / "registry.db")
+    con.execute(f"PRAGMA user_version = {SCHEMA_VERSION + 1}")
+    con.commit()
+    con.close()
+    with pytest.raises(RegistryError, match="более новой версией"):
+        Registry(data_dir=str(data))
+
+
+def test_type_change_drops_values_of_foreign_fields(reg, type_ids):
+    t, p = type_ids["Приказ"], type_ids["Письмо"]
+    f_all = reg.save_field(None, "Отдел", "text", None)
+    f_order = reg.save_field(None, "Основание", "text", t)
+    doc_id = reg.save_document(None, make_values(t, "1"), {f_all: "Кадры", f_order: "служебная записка"})
+    reg.save_document(doc_id, make_values(p, "1"), {f_all: "Кадры"})
+    assert reg.document(doc_id).custom == {f_all: "Кадры"}

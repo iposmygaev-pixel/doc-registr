@@ -702,3 +702,40 @@ def test_drag_and_drop_files(qapp, reg, type_ids, tmp_path, no_dialogs):
     locked = DocDialog(reg, doc_id=d.id)
     locked.dropEvent(QDropEvent(QPointF(5, 5), Qt.CopyAction, mime, Qt.LeftButton, Qt.NoModifier))
     assert locked.pending_add == []
+
+
+# ---------------------------------------------------------------- исправления 1.5.1
+def test_history_shows_custom_values_readably(qapp, reg, type_ids, no_dialogs):
+    t = type_ids["Приказ"]
+    f_chk = reg.save_field(None, "Срочно", "check", None)
+    f_date = reg.save_field(None, "Дата приёма", "date", None)
+    doc_id = reg.save_document(None, make_values(t, "П-1"), {f_date: "2026-03-01"})
+    dlg = DocDialog(reg, doc_id=doc_id)
+    dlg.unlock.setChecked(True)
+    dlg.custom_widgets[f_chk].setChecked(True)
+    dlg.custom_widgets[f_date].de.setDate(dlg.custom_widgets[f_date].de.date().fromString("2026-04-02", "yyyy-MM-dd"))
+    dlg.save()
+    details = reg.history(doc_id)[0]["details"]
+    assert "Срочно: — → да" in details and "Дата приёма: 01.03.2026 → 02.04.2026" in details
+
+
+def test_history_records_dropped_foreign_field(qapp, reg, type_ids, no_dialogs):
+    t, p = type_ids["Приказ"], type_ids["Письмо"]
+    f_order = reg.save_field(None, "Основание", "text", t)
+    doc_id = reg.save_document(None, make_values(t, "1"), {f_order: "записка"})
+    dlg = DocDialog(reg, doc_id=doc_id)
+    dlg.unlock.setChecked(True)
+    dlg.type_cb.setCurrentIndex(dlg.type_cb.findData(p))
+    dlg.save()
+    assert reg.document(doc_id).custom == {}
+    assert "Основание: записка → —" in reg.history(doc_id)[0]["details"]
+
+
+def test_preview_ignores_cancel_by_trashed_document(qapp, reg, type_ids, no_dialogs):
+    t = type_ids["Приказ"]
+    canc = reg.save_document(None, make_values(t, "О-1", "2026-01-01"), {})
+    doc_id = reg.save_document(None, make_values(t, "П-1", "2026-01-01", cancelled_by=canc), {})
+    reg.trash_document(canc)
+    assert reg.document(doc_id).status != st.STATUS_CANCELLED
+    dlg = DocDialog(reg, doc_id=doc_id)
+    assert st.STATUS_CANCELLED not in dlg.calc_label.text()

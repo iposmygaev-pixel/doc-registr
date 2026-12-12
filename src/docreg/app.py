@@ -8,7 +8,7 @@ from PySide6.QtCore import QLibraryInfo, QLocale, QTimer, QTranslator
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from . import APP_NAME, __version__
-from .storage import Registry
+from .storage import Registry, RegistryError
 from .ui.main_window import MainWindow
 
 ERROR_LOG = "error.log"
@@ -49,6 +49,9 @@ def main():
         app.installTranslator(translator)
     try:
         reg = Registry()
+    except RegistryError as e:  # база от более новой версии программы
+        QMessageBox.critical(None, APP_NAME, str(e))
+        return 1
     except Exception as e:  # нет прав на запись в папку и т.п.
         QMessageBox.critical(None, APP_NAME,
                              f"Не удалось открыть базу данных:\n{e}\n\n"

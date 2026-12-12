@@ -16,6 +16,7 @@ import tempfile
 import zipfile
 
 from . import __version__
+from .storage import SCHEMA_VERSION
 
 MANIFEST = "manifest.json"
 DB_NAME = "registry.db"
@@ -134,12 +135,15 @@ def _count_documents(con):
 
 
 def _check_db(db_path):
-    """Проверяет, что файл — целая база реестра. Возвращает число документов."""
+    """Проверяет, что файл — целая база реестра, которую эта версия программы может открыть.
+    Возвращает число документов."""
     try:
         con = sqlite3.connect(db_path)
         try:
             if con.execute("PRAGMA quick_check").fetchone()[0] != "ok":
                 raise ArchiveError("База в архиве повреждена.")
+            if con.execute("PRAGMA user_version").fetchone()[0] > SCHEMA_VERSION:
+                raise ArchiveError("База в архиве создана более новой версией программы. Обновите программу.")
             return _count_documents(con)
         finally:
             con.close()
@@ -148,11 +152,12 @@ def _check_db(db_path):
 
 
 def save_safety_copy(reg, prefix):
-    """Архив текущего состояния перед заменой или загрузкой данных; хранятся последние SAFETY_KEEP."""
-    os.makedirs(reg.backup_dir, exist_ok=True)
-    path = os.path.join(reg.backup_dir, archive_name(prefix=prefix + ARCHIVE_PREFIX))
+    """Архив текущего состояния перед заменой или загрузкой данных — в папку резервных копий
+    (как и автоматические архивы). Хранятся последние SAFETY_KEEP. Возвращает путь."""
+    folder = backup_dir(reg)
+    path = os.path.join(folder, archive_name(prefix=prefix + ARCHIVE_PREFIX))
     export_archive(reg, path)
-    prune(reg.backup_dir, SAFETY_KEEP, prefix=prefix)
+    prune(folder, SAFETY_KEEP, prefix=prefix)
     return path
 
 

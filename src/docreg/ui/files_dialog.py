@@ -3,26 +3,14 @@ import os
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QDialog, QGroupBox, QHBoxLayout, QHeaderView, QLabel,
-    QMessageBox, QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout,
+    QApplication, QDialog, QGroupBox, QHBoxLayout, QLabel, QMessageBox, QPushButton, QTableWidgetItem,
+    QVBoxLayout,
 )
 
 from ..storage import ROLE_SIGNED, ROLE_SOURCE
-from .common import open_path
+from .common import make_table, open_path
 
 ROLE_TITLES = {ROLE_SOURCE: "исходник", ROLE_SIGNED: "подписанный PDF"}
-
-
-def _table(headers):
-    t = QTableWidget(0, len(headers))
-    t.setHorizontalHeaderLabels(headers)
-    t.setEditTriggers(QAbstractItemView.NoEditTriggers)
-    t.setSelectionBehavior(QAbstractItemView.SelectRows)
-    t.setSelectionMode(QAbstractItemView.ExtendedSelection)
-    t.verticalHeader().hide()
-    t.setWordWrap(False)
-    t.horizontalHeader().setSectionResizeMode(len(headers) - 1, QHeaderView.Stretch)
-    return t
 
 
 class FilesCheckDialog(QDialog):
@@ -43,7 +31,7 @@ class FilesCheckDialog(QDialog):
         v = QVBoxLayout(box)
         v.addWidget(QLabel("Файл записан в карточке документа, но его нет в папке данных. "
                            "Прикрепите файл заново в карточке или уберите запись."))
-        self.missing = _table(["Документ", "Файл", "Где должен быть"])
+        self.missing = make_table(["Документ", "Файл", "Где должен быть"], stretch_col=2, multi_select=True)
         self.missing.doubleClicked.connect(self.open_doc)
         v.addWidget(self.missing)
         h = QHBoxLayout()
@@ -62,7 +50,7 @@ class FilesCheckDialog(QDialog):
         v = QVBoxLayout(box)
         v.addWidget(QLabel("Файлы лежат в папке данных, но не относятся ни к одному документу "
                            "(например, скопированы туда вручную)."))
-        self.orphans = _table(["Файл", "Папка"])
+        self.orphans = make_table(["Файл", "Папка"], stretch_col=1, multi_select=True)
         self.orphans.doubleClicked.connect(self.open_orphan_folder)
         v.addWidget(self.orphans)
         h = QHBoxLayout()
@@ -113,7 +101,6 @@ class FilesCheckDialog(QDialog):
                 it.setData(Qt.UserRole, i)
                 self.missing.setItem(i, j, it)
         self.missing.resizeColumnsToContents()
-        self.missing.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
         self.missing_box.setVisible(bool(chk.missing))
 
         self.orphans_box.setTitle(f"Лишние файлы ({len(chk.orphans)})")
@@ -126,7 +113,6 @@ class FilesCheckDialog(QDialog):
                 it.setToolTip(p)
                 self.orphans.setItem(i, j, it)
         self.orphans.resizeColumnsToContents()
-        self.orphans.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
         self.orphans_box.setVisible(bool(chk.orphans))
 
     @staticmethod

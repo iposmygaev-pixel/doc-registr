@@ -1,22 +1,13 @@
 """Окно «Корзина»: восстановление и окончательное удаление документов, журнал удалений."""
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
-    QAbstractItemView, QDialog, QHBoxLayout, QHeaderView, QLabel, QMessageBox, QPushButton,
-    QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
+    QDialog, QHBoxLayout, QLabel, QMessageBox, QPushButton, QTableWidgetItem, QTabWidget, QVBoxLayout,
+    QWidget,
 )
 
 from ..formats import fmt_date, fmt_timestamp
 from ..storage import RegistryError
-
-
-def _table(headers):
-    t = QTableWidget(0, len(headers))
-    t.setHorizontalHeaderLabels(headers)
-    t.setEditTriggers(QAbstractItemView.NoEditTriggers)
-    t.setSelectionBehavior(QAbstractItemView.SelectRows)
-    t.verticalHeader().hide()
-    t.setWordWrap(False)
-    return t
+from .common import make_table
 
 
 class TrashDialog(QDialog):
@@ -38,9 +29,7 @@ class TrashDialog(QDialog):
         self.info = QLabel()
         self.info.setWordWrap(True)
         v.addWidget(self.info)
-        self.table = _table(self.COLS)
-        self.table.setSelectionMode(QAbstractItemView.ExtendedSelection)
-        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        self.table = make_table(self.COLS, stretch_col=1, multi_select=True)
         self.table.doubleClicked.connect(self.open_doc)
         self.table.itemSelectionChanged.connect(self._update_buttons)
         v.addWidget(self.table)
@@ -61,8 +50,7 @@ class TrashDialog(QDialog):
         self.tabs.addTab(w, "Документы в корзине")
 
         # --- журнал окончательных удалений
-        self.log_table = _table(["Когда", "Кто", "Документ", "Подробности"])
-        self.log_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.Stretch)
+        self.log_table = make_table(["Когда", "Кто", "Документ", "Подробности"], stretch_col=3)
         self.tabs.addTab(self.log_table, "Журнал удалений")
 
         bottom = QHBoxLayout()
@@ -91,7 +79,6 @@ class TrashDialog(QDialog):
                 it.setData(Qt.UserRole, d.id)
                 self.table.setItem(i, j, it)
         self.table.resizeColumnsToContents()
-        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
 
         rows = self.reg.deletion_log()
         self.log_table.setRowCount(len(rows))
@@ -99,7 +86,6 @@ class TrashDialog(QDialog):
             for j, v in enumerate((fmt_timestamp(r["ts"]), r["user"], r["doc_label"], r["details"])):
                 self.log_table.setItem(i, j, QTableWidgetItem(v or ""))
         self.log_table.resizeColumnsToContents()
-        self.log_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.Stretch)
         self.tabs.setTabText(0, f"Документы в корзине ({len(docs)})")
         self._update_buttons()
 

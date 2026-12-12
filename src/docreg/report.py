@@ -16,7 +16,9 @@ from openpyxl.utils import get_column_letter
 from . import APP_NAME, __version__
 from . import status as st
 from .formats import parse_date, parse_number
-from .storage import ROLE_ATTACH, ROLE_SIGNED, ROLE_SOURCE, current_user, links_summary, reminders
+from .storage import (
+    ROLE_ATTACH, ROLE_SIGNED, ROLE_SOURCE, current_user, custom_text, links_summary, reminders,
+)
 
 DATE_FORMAT = "DD.MM.YYYY"
 RECENT_DAYS = 30
@@ -95,9 +97,7 @@ def _custom_value(kind, raw):
     if kind == "date":
         d = parse_date(raw)
         return (d, DATE_FORMAT) if d else (raw, None)
-    if kind == "check":
-        return "да", None
-    return raw, None
+    return custom_text(kind, raw) or None, None
 
 
 # ---------------------------------------------------------------- листы
@@ -117,6 +117,7 @@ def _register_sheet(ws, docs, fields, info, today):
     widths = [w for _, w in REGISTER_COLS] + [16] * len(fields) + [35]
     _header(ws, hr, titles, widths)
     ws.row_dimensions[hr].height = 30
+    col_status, col_left = titles.index("Статус") + 1, titles.index("Осталось дн.") + 1
     for i, d in enumerate(docs, start=hr + 1):
         cancelled = d.status == st.STATUS_CANCELLED
         n_att = sum(1 for f in d.files if f["role"] == ROLE_ATTACH)
@@ -141,11 +142,11 @@ def _register_sheet(ws, docs, fields, info, today):
             if cancelled:
                 c.font = GREY
         bg, fg = STATUS_COLORS[d.status]
-        sc = ws.cell(row=i, column=3)
+        sc = ws.cell(row=i, column=col_status)
         sc.fill = PatternFill("solid", fgColor=bg)
         sc.font = Font(bold=True, color=fg)
         if d.days_left is not None and d.days_left < 0 and not cancelled:
-            ws.cell(row=i, column=7).font = RED
+            ws.cell(row=i, column=col_left).font = RED
     last = hr + max(len(docs), 1)
     ws.freeze_panes = ws.cell(row=hr + 1, column=3)
     ws.auto_filter.ref = f"A{hr}:{get_column_letter(len(titles))}{last}"
@@ -202,7 +203,7 @@ def _deadlines_sheet(ws, docs, warn_days, info, today):
             for col, (value, fmt) in enumerate(vals, start=1):
                 c = _put(ws, row, col, value if value != "" else None, fmt)
                 c.border = BORDER
-                c.alignment = Alignment(vertical="top", wrap_text=col == 7)
+                c.alignment = Alignment(vertical="top", wrap_text=col == len(vals))
             row += 1
         row += 1
     _page_setup(ws, 5)
