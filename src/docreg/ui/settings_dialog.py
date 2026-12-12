@@ -8,7 +8,7 @@ from PySide6.QtWidgets import (
 )
 
 from .. import archive
-from ..storage import FIELD_KINDS
+from ..storage import FIELD_KINDS, RegistryError
 from .common import open_path
 
 
@@ -159,9 +159,9 @@ class SettingsDialog(QDialog):
         name, ok = QInputDialog.getText(self, "Новый вид документа", "Название:")
         if ok and name.strip():
             try:
-                self.reg.add_type(name.strip())
-            except Exception:
-                QMessageBox.warning(self, "Вид документа", "Такой вид уже есть.")
+                self.reg.add_type(name)
+            except RegistryError as e:
+                QMessageBox.warning(self, "Вид документа", str(e))
             self.refresh()
 
     def rename_type(self):
@@ -170,9 +170,9 @@ class SettingsDialog(QDialog):
             name, ok = QInputDialog.getText(self, "Переименовать", "Название:", text=old)
             if ok and name.strip():
                 try:
-                    self.reg.rename_type(tid, name.strip())
-                except Exception:
-                    QMessageBox.warning(self, "Вид документа", "Такой вид уже есть.")
+                    self.reg.rename_type(tid, name)
+                except RegistryError as e:
+                    QMessageBox.warning(self, "Вид документа", str(e))
                 self.refresh()
 
     def del_type(self):
@@ -185,7 +185,10 @@ class SettingsDialog(QDialog):
                                     "Сначала перенесите или удалите их.")
             return
         if QMessageBox.question(self, "Удаление", f"Удалить вид «{name}»?") == QMessageBox.Yes:
-            self.reg.delete_type(tid)
+            try:
+                self.reg.delete_type(tid)
+            except RegistryError as e:
+                QMessageBox.warning(self, "Удаление", str(e))
             self.refresh()
 
     def move_type(self, step):
@@ -206,13 +209,13 @@ class SettingsDialog(QDialog):
         for k, v in FIELD_KINDS.items():
             kind.addItem(v, k)
         if fl:
-            kind.setCurrentIndex(kind.findData(fl["kind"]))
+            kind.setCurrentIndex(max(0, kind.findData(fl["kind"])))
         tcb = QComboBox()
         tcb.addItem("все виды", None)
         for t in self.reg.types():
             tcb.addItem(t["name"], t["id"])
         if fl and fl["type_id"]:
-            tcb.setCurrentIndex(tcb.findData(fl["type_id"]))
+            tcb.setCurrentIndex(max(0, tcb.findData(fl["type_id"])))
         f.addRow("Название:", name)
         f.addRow("Тип значения:", kind)
         f.addRow("Для вида документов:", tcb)
@@ -221,8 +224,11 @@ class SettingsDialog(QDialog):
         bb.rejected.connect(dlg.reject)
         f.addRow(bb)
         if dlg.exec() == QDialog.Accepted and name.text().strip():
-            self.reg.save_field(fl["id"] if fl else None, name.text().strip(),
-                                kind.currentData(), tcb.currentData())
+            try:
+                self.reg.save_field(fl["id"] if fl else None, name.text(),
+                                    kind.currentData(), tcb.currentData())
+            except RegistryError as e:
+                QMessageBox.warning(self, "Поле", str(e))
             self.refresh()
 
     def _sel_field(self):
@@ -275,10 +281,10 @@ class SettingsDialog(QDialog):
         try:
             path = archive.run_backup(self.reg)
         except Exception as e:
-            QApplication.restoreOverrideCursor()
             QMessageBox.critical(self, "Резервная копия", f"Не удалось создать архив:\n{e}")
             return
-        QApplication.restoreOverrideCursor()
+        finally:
+            QApplication.restoreOverrideCursor()
         self.bk_last.setText(archive.last_backup(self.reg).strftime("%d.%m.%Y %H:%M"))
         QMessageBox.information(self, "Резервная копия", f"Архив создан:\n{path}")
 

@@ -6,7 +6,7 @@ from PySide6.QtGui import QDesktopServices, QStandardItem
 from PySide6.QtWidgets import QDateEdit, QMessageBox
 
 from .. import status as st
-from ..storage import parse_date
+from ..formats import parse_date
 
 STATUS_COLORS = {
     st.STATUS_ACTIVE: ("#dff3e4", "#1e6b34"),

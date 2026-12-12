@@ -1,5 +1,6 @@
 """Карточка документа: реквизиты, файлы, история, блокировка."""
 import os
+import sqlite3
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
@@ -10,7 +11,8 @@ from PySide6.QtWidgets import (
 )
 
 from .. import status as st
-from ..storage import ROLE_ATTACH, ROLE_SIGNED, ROLE_SOURCE, Doc, fmt_date
+from ..formats import fmt_date, fmt_timestamp, format_number, parse_number
+from ..storage import ROLE_ATTACH, ROLE_SIGNED, ROLE_SOURCE, Doc, RegistryError
 from .common import PDF_FILTER, STATUS_COLORS, WORD_FILTER, iso, make_date_edit, open_path, qdate
 
 
@@ -24,6 +26,7 @@ class DocDialog(QDialog):
         self.setWindowTitle(self.doc.label if self.doc else "Новый документ")
         self.resize(760, 680)
         self.custom_widgets = {}
+        self._custom_initial = {}  # {field_id: (значение в базе, значение виджета при открытии)}
 
         lay = QVBoxLayout(self)
         self.lock_banner = QLabel(
@@ -109,8 +112,9 @@ class DocDialog(QDialog):
         form.addRow("Краткое содержание:", self.subject)
 
         self.responsible = QLineEdit(d.responsible if d else "")
-        names = sorted({x.responsible for x in self.reg.documents() if x.responsible})
-        self.responsible.setCompleter(QCompleter(names))
+        completer = QCompleter(self.reg.responsibles(), self.responsible)
+        completer.setCaseSensitivity(Qt.CaseInsensitive)
+        self.responsible.setCompleter(completer)
         form.addRow("Ответственный:", self.responsible)
 
         self.note = QPlainTextEdit(d.note if d else "")
@@ -162,10 +166,11 @@ class DocDialog(QDialog):
         self.tabs.addTab(w, "Документ")
 
     def _rebuild_custom(self):
-        old = {fid: self._custom_value(fid) for fid in self.custom_widgets}
+        old = self._custom_values()
         while self.custom_form.rowCount():
             self.custom_form.removeRow(0)
         self.custom_widgets = {}
+        self._custom_initial = {}
         fields = self.reg.fields(self.type_cb.currentData())
         for f in fields:
             val = old.get(f["id"], self.doc.custom.get(f["id"]) if self.doc else None)
@@ -174,12 +179,9 @@ class DocDialog(QDialog):
                 wdg = QDoubleSpinBox()
                 wdg.setRange(-1e12, 1e12)
                 wdg.setDecimals(2)
-                wdg.setSpecialValueText(" ")
-                wdg.setMinimum(-1e12)
-                try:
-                    wdg.setValue(float(val))
-                except (TypeError, ValueError):
-                    wdg.setValue(wdg.minimum())
+                wdg.setSpecialValueText(" ")    # минимум диапазона = «пусто»
+                num = parse_number(val)
+                wdg.setValue(num if num is not None else wdg.minimum())
             elif kind == "date":
                 wdg = QWidget()
                 h = QHBoxLayout(wdg)
@@ -200,15 +202,29 @@ class DocDialog(QDialog):
                 wdg = QLineEdit(val or "")
             wdg.kind = kind
             self.custom_widgets[f["id"]] = wdg
+            self._custom_initial[f["id"]] = (val, self._custom_value(f["id"]))
             self.custom_form.addRow(f["name"] + ":", wdg)
         self.custom_box.setVisible(bool(fields))
         if hasattr(self, "unlock"):
             self._apply_lock()
 
+    def _custom_values(self):
+        """Значения своих полей для сохранения.
+
+        Если виджет не трогали, остаётся значение из базы. Так не теряются значения,
+        которые виджет не может показать (например, текст в поле, ставшем числовым).
+        """
+        out = {}
+        for fid in self.custom_widgets:
+            cur = self._custom_value(fid)
+            stored, initial = self._custom_initial.get(fid, (None, None))
+            out[fid] = stored if cur == initial and stored not in (None, "") else cur
+        return out
+
     def _custom_value(self, fid):
         w = self.custom_widgets[fid]
         if w.kind == "number":
-            return "" if w.value() == w.minimum() else ("%g" % w.value())
+            return "" if w.value() == w.minimum() else format_number(w.value(), w.decimals())
         if w.kind == "date":
             return iso(w.de.date()) if w.chk.isChecked() else ""
         if w.kind == "check":
@@ -391,8 +407,7 @@ class DocDialog(QDialog):
             rows = self.reg.history(self.doc.id)
             t.setRowCount(len(rows))
             for i, r in enumerate(rows):
-                ts = r["ts"]
-                ts = f"{ts[8:10]}.{ts[5:7]}.{ts[0:4]} {ts[11:16]}"
+                ts = fmt_timestamp(r["ts"])
                 for j, v in enumerate((ts, r["user"], r["action"], r["details"])):
                     t.setItem(i, j, QTableWidgetItem(v or ""))
             t.resizeColumnsToContents()
@@ -448,7 +463,7 @@ class DocDialog(QDialog):
                 return next((t["name"] for t in self.reg.types() if t["id"] == v), str(v))
             if k == "cancelled_by":
                 o = self.reg.document(v)
-                return o.label if o else str(v)
+                return o.label if o else f"документ #{v}"
             return str(v)
 
         parts = []
@@ -470,25 +485,35 @@ class DocDialog(QDialog):
             self.tabs.setCurrentIndex(0)
             self.number.setFocus()
             return
-        dup = [x for x in self.reg.documents()
-               if x.type_id == vals["type_id"] and x.number.lower() == vals["number"].lower()
-               and (not self.doc or x.id != self.doc.id)]
+        dup = self.reg.find_number(vals["type_id"], vals["number"],
+                                   exclude_id=self.doc.id if self.doc else None)
         if dup and QMessageBox.question(
                 self, "Повтор номера",
-                f"Уже есть: {dup[0].label}.\nВсё равно сохранить?") != QMessageBox.Yes:
+                f"Уже есть: {dup.label}.\nВсё равно сохранить?") != QMessageBox.Yes:
             return
-        custom = {fid: self._custom_value(fid) for fid in self.custom_widgets}
+        custom = self._custom_values()
         changes = self._describe_changes(vals, custom)
-        doc_id = self.reg.save_document(self.doc.id if self.doc else None, vals, custom, changes)
-        for fid in self.pending_remove:
-            self.reg.remove_file(fid)
+        try:
+            doc_id = self.reg.save_document(self.doc.id if self.doc else None, vals, custom, changes)
+        except RegistryError as e:
+            QMessageBox.warning(self, "Сохранение", str(e))
+            return
+        except sqlite3.Error as e:
+            QMessageBox.critical(self, "Сохранение", f"Не удалось записать документ в базу:\n{e}")
+            return
         errors = []
+        for fid in self.pending_remove:
+            try:
+                self.reg.remove_file(fid)
+            except (OSError, sqlite3.Error) as e:
+                errors.append(f"удаление файла: {e}")
         for role, path in self.pending_add:
             if role:
                 try:
                     self.reg.attach(doc_id, role, path)
-                except OSError as e:
+                except (OSError, RegistryError, sqlite3.Error) as e:
                     errors.append(f"{path}: {e}")
         if errors:
-            QMessageBox.warning(self, "Файлы", "Не удалось скопировать:\n" + "\n".join(errors))
+            QMessageBox.warning(self, "Файлы", "Документ сохранён, но с файлами возникли ошибки:\n"
+                                + "\n".join(errors))
         self.accept()

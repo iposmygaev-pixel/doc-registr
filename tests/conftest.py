@@ -8,7 +8,7 @@ def reg(tmp_path):
     """Пустой реестр во временной папке."""
     r = Registry(data_dir=str(tmp_path / "data"))
     yield r
-    r.con.close()
+    r.close()
 
 
 @pytest.fixture

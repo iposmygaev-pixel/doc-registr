@@ -1,4 +1,5 @@
 """Главное окно: список видов документов слева, таблица справа, поиск, напоминание."""
+import html
 import json
 
 from PySide6.QtCore import QSortFilterProxyModel, Qt, QTimer
@@ -12,10 +13,23 @@ from PySide6.QtWidgets import (
 from .. import APP_NAME, __version__
 from .. import archive
 from .. import status as st
-from ..storage import ROLE_ATTACH, ROLE_SIGNED, ROLE_SOURCE, fmt_date
+from ..formats import fmt_date, natural_key, parse_number
+from ..storage import FILTER_VALID, ROLE_ATTACH, ROLE_SIGNED, ROLE_SOURCE, filter_documents, reminders
 from .common import STATUS_COLORS, SortItem, open_path
 from .doc_dialog import DocDialog
 from .settings_dialog import SettingsDialog
+
+
+# Номера базовых столбцов таблицы
+COL_TYPE, COL_NUMBER, COL_STATUS, COL_SIGN, COL_TERM, COL_END, COL_LEFT, COL_SUBJECT, \
+    COL_RESP, COL_SOURCE, COL_SIGNED, COL_ATTACH, COL_CANCEL = range(13)
+
+DEFAULT_WIDTHS = {"Вид": 140, "Номер": 90, "Статус": 105, "Дата подписания": 110, "Срок, дн.": 75,
+                  "Действует до": 100, "Осталось дн.": 90, "Краткое содержание": 300,
+                  "Ответственный": 140, "Исходник": 75, "PDF": 60, "Приложений": 85,
+                  "Отменён документом": 200, "Примечание": 220}
+
+NO_VALUE_KEY = 10 ** 9      # ключ сортировки для пустых сроков/дат: в конце списка
 
 
 class MainWindow(QMainWindow):
@@ -50,7 +64,7 @@ class MainWindow(QMainWindow):
         tb.addWidget(QLabel("   Статус: "))
         self.status_cb = QComboBox()
         self.status_cb.addItem("Все", None)
-        self.status_cb.addItem("Действующие (все)", "__valid__")
+        self.status_cb.addItem("Действующие (все)", FILTER_VALID)
         for s in st.ALL_STATUSES:
             self.status_cb.addItem(s, s)
         self.status_cb.currentIndexChanged.connect(self.refresh)
@@ -91,7 +105,7 @@ class MainWindow(QMainWindow):
         self.view.setContextMenuPolicy(Qt.CustomContextMenu)
         self.view.customContextMenuRequested.connect(self._row_menu)
         hh = self.view.horizontalHeader()
-        hh.setSortIndicator(3, Qt.DescendingOrder)
+        hh.setSortIndicator(COL_SIGN, Qt.DescendingOrder)
         hh.setContextMenuPolicy(Qt.CustomContextMenu)
         hh.customContextMenuRequested.connect(self._header_menu)
         hh.sectionResized.connect(lambda *_: self._save_widths_later())
@@ -193,145 +207,156 @@ class MainWindow(QMainWindow):
         return f"cols_{self.current_type() or 'all'}"
 
     # ---------- таблица ----------
+    @staticmethod
+    def _field_item(kind, val):
+        val = val or ""
+        if kind == "date":
+            return SortItem(fmt_date(val), val)
+        if kind == "check":
+            return SortItem("да" if val else "", 1 if val else 0)
+        if kind == "number":
+            num = parse_number(val)
+            return SortItem(val, num if num is not None else -1e18)
+        return SortItem(val)
+
+    def _make_row(self, d, fields):
+        src, sig = d.file_of(ROLE_SOURCE), d.file_of(ROLE_SIGNED)
+        n_att = sum(1 for f in d.files if f["role"] == ROLE_ATTACH)
+        cancelled = d.status == st.STATUS_CANCELLED
+        row = [
+            SortItem(d.type_name),
+            SortItem(d.number, natural_key(d.number)),
+            SortItem(d.status, st.ALL_STATUSES.index(d.status)),
+            SortItem(fmt_date(d.sign_date), d.sign_date or ""),
+            SortItem(str(d.term_days) if d.term_days else "бессрочно", d.term_days or NO_VALUE_KEY),
+            SortItem(fmt_date(d.end_date), d.end_date.isoformat() if d.end_date else "9999"),
+            SortItem("" if d.days_left is None or cancelled else str(d.days_left),
+                     d.days_left if d.days_left is not None and not cancelled else NO_VALUE_KEY),
+            SortItem(d.subject.replace("\n", " ")),
+            SortItem(d.responsible),
+            SortItem("есть" if src else "—", 1 if src else 0),
+            SortItem("есть" if sig else "—", 1 if sig else 0),
+            SortItem(str(n_att) if n_att else "", n_att),
+            SortItem(d.cancelled_by_label),
+        ]
+        row += [self._field_item(f["kind"], d.custom.get(f["id"])) for f in fields]
+        row.append(SortItem(d.note.replace("\n", " ")))
+        row[COL_TYPE].setData(d.id, Qt.UserRole)
+        if src:
+            row[COL_SOURCE].setToolTip(src["orig_name"] + "\nДвойной щелчок — открыть")
+        if sig:
+            row[COL_SIGNED].setToolTip(sig["orig_name"] + "\nДвойной щелчок — открыть")
+        if d.subject:
+            row[COL_SUBJECT].setToolTip(d.subject)
+        bg, fg = STATUS_COLORS[d.status]
+        row[COL_STATUS].setBackground(QBrush(QColor(bg)))
+        row[COL_STATUS].setForeground(QBrush(QColor(fg)))
+        font = row[COL_STATUS].font()
+        font.setBold(True)
+        row[COL_STATUS].setFont(font)
+        if d.days_left is not None and d.days_left < 0 and not cancelled:
+            row[COL_LEFT].setForeground(QBrush(QColor("#b42318")))
+        if cancelled:
+            for i, it in enumerate(row):
+                if i != COL_STATUS:
+                    it.setForeground(QBrush(QColor("#8a8a8a")))
+        for i in (COL_NUMBER, COL_SIGN, COL_TERM, COL_END, COL_LEFT, COL_SOURCE, COL_SIGNED, COL_ATTACH):
+            row[i].setTextAlignment(Qt.AlignCenter)
+        return row
+
     def refresh(self):
         self._loading = True
+        keep_id = self.selected_id()
         tid = self.current_type()
         all_docs = self.reg.documents()
         fields = self.reg.fields(all_types=True) if tid is None else self.reg.fields(tid)
         cols = self.BASE_COLS + [f["name"] for f in fields] + ["Примечание"]
-        docs = [d for d in all_docs if tid is None or d.type_id == tid]
-        q = self.search.text().strip().lower()
-        if q:
-            docs = [d for d in docs if q in " ".join(
-                [d.number, d.subject, d.responsible, d.note, d.type_name, d.cancelled_by_label]
-                + [str(x) for x in d.custom.values()]).lower()]
-        status_filter = self.status_cb.currentData()
-        if status_filter == "__valid__":
-            docs = [d for d in docs if d.status in st.VALID_STATUSES]
-        elif status_filter:
-            docs = [d for d in docs if d.status == status_filter]
+        docs = filter_documents(all_docs, tid, self.search.text(), self.status_cb.currentData())
 
-        sort_col = self.view.horizontalHeader().sortIndicatorSection()
-        sort_ord = self.view.horizontalHeader().sortIndicatorOrder()
+        hh = self.view.horizontalHeader()
+        sort_col, sort_ord = hh.sortIndicatorSection(), hh.sortIndicatorOrder()
         self.model.clear()
         self.model.setHorizontalHeaderLabels(cols)
         for d in docs:
-            src, sig = d.file_of(ROLE_SOURCE), d.file_of(ROLE_SIGNED)
-            n_att = sum(1 for f in d.files if f["role"] == ROLE_ATTACH)
-            row = [
-                SortItem(d.type_name),
-                SortItem(d.number, d.number.zfill(20)),
-                SortItem(d.status, st.ALL_STATUSES.index(d.status)),
-                SortItem(fmt_date(d.sign_date), d.sign_date or ""),
-                SortItem(str(d.term_days) if d.term_days else "бессрочно", d.term_days or 10 ** 9),
-                SortItem(fmt_date(d.end_date), d.end_date.isoformat() if d.end_date else "9999"),
-                SortItem("" if d.days_left is None or d.status == st.STATUS_CANCELLED else str(d.days_left),
-                         d.days_left if d.days_left is not None else 10 ** 9),
-                SortItem(d.subject.replace("\n", " ")),
-                SortItem(d.responsible),
-                SortItem("есть" if src else "—", 1 if src else 0),
-                SortItem("есть" if sig else "—", 1 if sig else 0),
-                SortItem(str(n_att) if n_att else "", n_att),
-                SortItem(d.cancelled_by_label),
-            ]
-            for f in fields:
-                val = d.custom.get(f["id"], "") or ""
-                if f["kind"] == "date":
-                    row.append(SortItem(fmt_date(val), val))
-                elif f["kind"] == "check":
-                    row.append(SortItem("да" if val else "", 1 if val else 0))
-                elif f["kind"] == "number":
-                    try:
-                        row.append(SortItem(val, float(val)))
-                    except ValueError:
-                        row.append(SortItem(val, -1e18))
-                else:
-                    row.append(SortItem(val))
-            row.append(SortItem(d.note.replace("\n", " ")))
-            row[0].setData(d.id, Qt.UserRole)
-            if src:
-                row[9].setToolTip(src["orig_name"] + "\nДвойной щелчок — открыть")
-            if sig:
-                row[10].setToolTip(sig["orig_name"] + "\nДвойной щелчок — открыть")
-            if d.subject:
-                row[7].setToolTip(d.subject)
-            bg, fg = STATUS_COLORS[d.status]
-            row[2].setBackground(QBrush(QColor(bg)))
-            row[2].setForeground(QBrush(QColor(fg)))
-            f = row[2].font()
-            f.setBold(True)
-            row[2].setFont(f)
-            if d.days_left is not None and d.days_left < 0 and d.status != st.STATUS_CANCELLED:
-                row[6].setForeground(QBrush(QColor("#b42318")))
-            if d.status == st.STATUS_CANCELLED:
-                for i, it in enumerate(row):
-                    if i != 2:
-                        it.setForeground(QBrush(QColor("#8a8a8a")))
-            for i in (1, 3, 4, 5, 6, 9, 10, 11):
-                row[i].setTextAlignment(Qt.AlignCenter)
-            self.model.appendRow(row)
+            self.model.appendRow(self._make_row(d, fields))
 
-        self.view.setColumnHidden(0, tid is not None)
+        self.view.setColumnHidden(COL_TYPE, tid is not None)
         self._restore_columns(cols)
-        if sort_col >= 0:
+        if 0 <= sort_col < len(cols):
             self.view.sortByColumn(sort_col, sort_ord)
         else:
-            self.view.sortByColumn(3, Qt.DescendingOrder)
+            self.view.sortByColumn(COL_SIGN, Qt.DescendingOrder)
+        self._select_id(keep_id)
         self._update_status(all_docs)
         self._update_nav_counts(all_docs)
         self._loading = False
 
+    def _select_id(self, doc_id):
+        if doc_id is None:
+            return
+        for r in range(self.model.rowCount()):
+            if self.model.item(r, COL_TYPE).data(Qt.UserRole) == doc_id:
+                idx = self.proxy.mapFromSource(self.model.index(r, COL_NUMBER))
+                self.view.setCurrentIndex(idx)
+                self.view.scrollTo(idx)
+                return
+
     def _update_status(self, all_docs):
-        tid = self.current_type()
-        scope = [d for d in all_docs if tid is None or d.type_id == tid]
+        scope = filter_documents(all_docs, self.current_type())
         cnt = {s: sum(1 for d in scope if d.status == s) for s in st.ALL_STATUSES}
         parts = [f"{s}: {cnt[s]}" for s in st.ALL_STATUSES if cnt[s]]
         shown = self.proxy.rowCount()
         self.statusBar().showMessage(f"Показано {shown} из {len(scope)}   |   " + "   ".join(parts))
 
-    def _restore_columns(self, cols):
+    # ---------- настройки столбцов (скрытые, ширина) ----------
+    def _col_settings(self):
         try:
-            saved = json.loads(self.reg.setting(self._tab_key(), "{}"))
+            saved = json.loads(self.reg.setting(self._tab_key(), "{}") or "{}")
         except ValueError:
             saved = {}
-        hidden, widths = saved.get("hidden", []), saved.get("widths", {})
-        defaults = {"Вид": 140, "Номер": 90, "Статус": 105, "Дата подписания": 110, "Срок, дн.": 75,
-                    "Действует до": 100, "Осталось дн.": 90, "Краткое содержание": 300,
-                    "Ответственный": 140, "Исходник": 75, "PDF": 60, "Приложений": 85,
-                    "Отменён документом": 200, "Примечание": 220}
+        if not isinstance(saved, dict):
+            saved = {}
+        if not isinstance(saved.get("hidden"), list):
+            saved["hidden"] = []
+        if not isinstance(saved.get("widths"), dict):
+            saved["widths"] = {}
+        return saved
+
+    def _store_col_settings(self, saved):
+        self.reg.set_setting(self._tab_key(), json.dumps(saved, ensure_ascii=False))
+
+    def _restore_columns(self, cols):
+        saved = self._col_settings()
+        hidden, widths = saved["hidden"], saved["widths"]
         for i, name in enumerate(cols):
-            if i == 0 and self.current_type() is not None:
+            if i == COL_TYPE and self.current_type() is not None:
                 continue
             self.view.setColumnHidden(i, name in hidden)
-            self.view.setColumnWidth(i, int(widths.get(name, defaults.get(name, 130))))
+            try:
+                width = int(widths.get(name, DEFAULT_WIDTHS.get(name, 130)))
+            except (TypeError, ValueError):
+                width = DEFAULT_WIDTHS.get(name, 130)
+            self.view.setColumnWidth(i, max(30, width))
 
     def _save_widths_later(self):
         if not self._loading:
             self._width_timer.start()
 
     def _save_widths(self):
-        cols = [self.model.headerData(i, Qt.Horizontal) for i in range(self.model.columnCount())]
-        try:
-            saved = json.loads(self.reg.setting(self._tab_key(), "{}"))
-        except ValueError:
-            saved = {}
-        saved["widths"] = {c: self.view.columnWidth(i) for i, c in enumerate(cols)
-                           if not self.view.isColumnHidden(i)} | {
-            k: v for k, v in saved.get("widths", {}).items() if k in saved.get("hidden", [])}
-        self.reg.set_setting(self._tab_key(), json.dumps(saved, ensure_ascii=False))
+        saved = self._col_settings()
+        for i in range(self.model.columnCount()):
+            if not self.view.isColumnHidden(i):
+                saved["widths"][self.model.headerData(i, Qt.Horizontal)] = self.view.columnWidth(i)
+        self._store_col_settings(saved)
 
     def _header_menu(self, pos):
         menu = QMenu(self)
-        try:
-            saved = json.loads(self.reg.setting(self._tab_key(), "{}"))
-        except ValueError:
-            saved = {}
-        hidden = set(saved.get("hidden", []))
+        hidden = set(self._col_settings()["hidden"])
         menu.addSection("Показывать столбцы")
         for i in range(self.model.columnCount()):
-            name = self.model.headerData(i, Qt.Horizontal)
-            if i == 0 and self.current_type() is not None:
+            if i == COL_TYPE and self.current_type() is not None:
                 continue
+            name = self.model.headerData(i, Qt.Horizontal)
             a = menu.addAction(name)
             a.setCheckable(True)
             a.setChecked(name not in hidden)
@@ -341,14 +366,14 @@ class MainWindow(QMainWindow):
         menu.exec(self.view.horizontalHeader().mapToGlobal(pos))
 
     def _toggle_col(self, name, on):
-        try:
-            saved = json.loads(self.reg.setting(self._tab_key(), "{}"))
-        except ValueError:
-            saved = {}
-        hidden = set(saved.get("hidden", []))
-        hidden.discard(name) if on else hidden.add(name)
+        saved = self._col_settings()
+        hidden = set(saved["hidden"])
+        if on:
+            hidden.discard(name)
+        else:
+            hidden.add(name)
         saved["hidden"] = sorted(hidden)
-        self.reg.set_setting(self._tab_key(), json.dumps(saved, ensure_ascii=False))
+        self._store_col_settings(saved)
         self.refresh()
 
     # ---------- действия ----------
@@ -357,7 +382,8 @@ class MainWindow(QMainWindow):
         if not idx.isValid():
             return None
         src = self.proxy.mapToSource(idx)
-        return self.model.item(src.row(), 0).data(Qt.UserRole)
+        item = self.model.item(src.row(), COL_TYPE)
+        return item.data(Qt.UserRole) if item else None
 
     def new_doc(self):
         if not self.reg.types():
@@ -372,7 +398,7 @@ class MainWindow(QMainWindow):
             return
         if index is not None and hasattr(index, "column"):
             col = self.proxy.mapToSource(index).column()
-            role = {9: ROLE_SOURCE, 10: ROLE_SIGNED}.get(col)
+            role = {COL_SOURCE: ROLE_SOURCE, COL_SIGNED: ROLE_SIGNED}.get(col)
             if role:
                 d = self.reg.document(doc_id)
                 f = d.file_of(role) if d else None
@@ -387,12 +413,15 @@ class MainWindow(QMainWindow):
         if not doc_id:
             return
         d = self.reg.document(doc_id)
+        if d is None:
+            self.refresh()
+            return
         text, ok = QInputDialog.getText(
             self, "Удаление документа",
             f"Будет удалён документ «{d.label}» и все его файлы ({len(d.files)}).\n"
             f"Это нельзя отменить. Для подтверждения введите номер документа:")
         if ok:
-            if text.strip() == d.number:
+            if text.strip().casefold() == d.number.strip().casefold():
                 self.reg.delete_document(doc_id)
                 self.refresh()
             else:
@@ -403,6 +432,8 @@ class MainWindow(QMainWindow):
         if not doc_id:
             return
         d = self.reg.document(doc_id)
+        if d is None:
+            return
         menu = QMenu(self)
         menu.addAction("Открыть карточку", self.open_doc)
         for role, title in ((ROLE_SOURCE, "Открыть исходник (Word)"), (ROLE_SIGNED, "Открыть подписанный (PDF)")):
@@ -421,9 +452,7 @@ class MainWindow(QMainWindow):
     def remind(self, force=False):
         if not force and self.reg.setting("remind", "1") != "1":
             return
-        docs = self.reg.documents()
-        exp = sorted((d for d in docs if d.status == st.STATUS_EXPIRING), key=lambda d: d.days_left)
-        recent = [d for d in docs if d.status == st.STATUS_EXPIRED and d.days_left >= -30]
+        exp, recent = reminders(self.reg.documents())
         if not exp and not recent:
             if force:
                 QMessageBox.information(self, "Сроки документов",
@@ -432,10 +461,11 @@ class MainWindow(QMainWindow):
         lines = []
         if exp:
             lines.append(f"<b>Истекают в ближайшие {self.reg.warn_days} дн.:</b>")
-            lines += [f"• {d.label} — до {d.end_date:%d.%m.%Y} (осталось {d.days_left} дн.)" for d in exp]
+            lines += [f"• {html.escape(d.label)} — до {d.end_date:%d.%m.%Y} (осталось {d.days_left} дн.)"
+                      for d in exp]
         if recent:
             lines.append("<br><b>Истекли за последние 30 дней:</b>")
-            lines += [f"• {d.label} — истёк {d.end_date:%d.%m.%Y}" for d in recent]
+            lines += [f"• {html.escape(d.label)} — истёк {d.end_date:%d.%m.%Y}" for d in recent]
         QMessageBox.information(self, "Сроки документов", "<br>".join(lines))
 
     def startup(self):
@@ -463,10 +493,10 @@ class MainWindow(QMainWindow):
         try:
             m = archive.export_archive(self.reg, path)
         except Exception as e:
-            QApplication.restoreOverrideCursor()
             QMessageBox.critical(self, "Архив", f"Не удалось создать архив:\n{e}")
             return
-        QApplication.restoreOverrideCursor()
+        finally:
+            QApplication.restoreOverrideCursor()
         QMessageBox.information(
             self, "Архив создан",
             f"Архив сохранён:\n{path}\n\nДокументов: {m['documents']}, файлов: {m['files']}.\n\n"
@@ -505,11 +535,11 @@ class MainWindow(QMainWindow):
         try:
             m, safety = archive.import_archive(self.reg, path)
         except Exception as e:
-            QApplication.restoreOverrideCursor()
             QMessageBox.critical(self, "Архив", f"Восстановление не выполнено, данные не изменены:\n{e}")
             return
-        QApplication.restoreOverrideCursor()
-        self.rebuild_tabs()
+        finally:
+            QApplication.restoreOverrideCursor()
+            self.rebuild_tabs()
         QMessageBox.information(
             self, "Готово",
             f"База загружена из архива.\nДокументов: {len(self.reg.documents())}.\n\n"

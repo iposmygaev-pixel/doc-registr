@@ -44,6 +44,8 @@ def archive_name(now=None, prefix=ARCHIVE_PREFIX):
 # ---------------------------------------------------------------- экспорт
 def export_archive(reg, path):
     """Сохраняет базу и все файлы реестра в zip. Возвращает manifest."""
+    if reg._inside_files(path):
+        raise ArchiveError("Нельзя сохранять архив в папку с файлами реестра. Выберите другую папку.")
     os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
     tmp_dir = tempfile.mkdtemp(prefix="docreg_")
     part = path + ".part"
@@ -58,8 +60,9 @@ def export_archive(reg, path):
         n_files = 0
         with zipfile.ZipFile(part, "w", zipfile.ZIP_DEFLATED) as z:
             z.write(tmp_db, DB_NAME)
-            for root, _, names in os.walk(reg.files_dir):
-                for name in names:
+            for root, dirs, names in os.walk(reg.files_dir):
+                dirs.sort()
+                for name in sorted(names):
                     full = os.path.join(root, name)
                     rel = os.path.relpath(full, reg.data_dir).replace(os.sep, "/")
                     z.write(full, rel)
@@ -85,7 +88,7 @@ def _check_names(z):
     """Защита от путей вида ../ и абсолютных путей внутри архива."""
     for name in z.namelist():
         parts = name.replace("\\", "/").split("/")
-        if name.startswith(("/", "\\")) or ".." in parts or ":" in parts[0]:
+        if name.startswith(("/", "\\")) or ".." in parts or any(":" in x for x in parts):
             raise ArchiveError(f"Недопустимый путь в архиве: {name}")
         if name not in (MANIFEST, DB_NAME) and parts[0] != FILES_DIR:
             raise ArchiveError(f"Посторонний файл в архиве: {name}")
@@ -99,21 +102,32 @@ def read_manifest(path):
             names = z.namelist()
             if DB_NAME not in names:
                 raise ArchiveError("В архиве нет базы реестра (registry.db).")
-            if MANIFEST in names:
-                try:
-                    return json.loads(z.read(MANIFEST).decode("utf-8"))
-                except ValueError as e:
-                    raise ArchiveError("Описание архива повреждено.") from e
-            return {"format": None, "files": sum(1 for n in names if n.startswith(FILES_DIR + "/"))}
-    except zipfile.BadZipFile as e:
+            n_files = sum(1 for n in names if n.startswith(FILES_DIR + "/") and not n.endswith("/"))
+            if MANIFEST not in names:
+                return {"format": None, "files": n_files}
+            try:
+                manifest = json.loads(z.read(MANIFEST).decode("utf-8"))
+            except ValueError as e:      # в т.ч. UnicodeDecodeError
+                raise ArchiveError("Описание архива повреждено.") from e
+    except (zipfile.BadZipFile, OSError) as e:
         raise ArchiveError("Файл повреждён или не является zip-архивом.") from e
+    if not isinstance(manifest, dict):
+        raise ArchiveError("Описание архива повреждено.")
+    fmt = manifest.get("format")
+    if isinstance(fmt, int) and fmt > ARCHIVE_FORMAT:
+        raise ArchiveError("Архив создан более новой версией программы "
+                           f"({manifest.get('app_version', '?')}). Обновите программу.")
+    manifest.setdefault("files", n_files)
+    return manifest
 
 
 def _check_db(db_path):
+    """Проверяет, что файл — целая база реестра. Возвращает число документов."""
     try:
         con = sqlite3.connect(db_path)
         try:
-            con.execute("SELECT COUNT(*) FROM documents").fetchone()
+            if con.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+                raise ArchiveError("База в архиве повреждена.")
             return con.execute("SELECT COUNT(*) FROM documents").fetchone()[0]
         finally:
             con.close()
@@ -126,16 +140,16 @@ def import_archive(reg, path):
     """Заменяет текущие данные содержимым архива.
 
     Перед заменой текущее состояние сохраняется архивом before_import_*.zip
-    в папку резервных копий. Возвращает (manifest, путь к страховочному архиву).
+    в папку резервных копий. Если заменить данные не удалось, прежние данные
+    возвращаются на место. Возвращает (manifest, путь к страховочному архиву).
     """
     manifest = read_manifest(path)
-    tmp_dir = tempfile.mkdtemp(prefix="docreg_import_")
+    tmp_dir = tempfile.mkdtemp(prefix="docreg_import_", dir=reg.data_dir)
     try:
         with zipfile.ZipFile(path) as z:
             z.extractall(tmp_dir)
         new_db = os.path.join(tmp_dir, DB_NAME)
-        manifest.setdefault("documents", _check_db(new_db))
-        _check_db(new_db)
+        manifest["documents"] = _check_db(new_db)
 
         local = {k: reg.setting(k) for k in LOCAL_SETTINGS}
         os.makedirs(reg.backup_dir, exist_ok=True)
@@ -143,26 +157,56 @@ def import_archive(reg, path):
         export_archive(reg, safety)
         prune(reg.backup_dir, SAFETY_KEEP, prefix=SAFETY_PREFIX)
 
-        reg.close()
-        try:
-            shutil.rmtree(reg.files_dir, ignore_errors=True)
-            new_files = os.path.join(tmp_dir, FILES_DIR)
-            if os.path.isdir(new_files):
-                shutil.move(new_files, reg.files_dir)
-            else:
-                os.makedirs(reg.files_dir, exist_ok=True)
-            shutil.copy2(new_db, reg.db_path)
-        finally:
-            reg._open()
+        new_files = os.path.join(tmp_dir, FILES_DIR)
+        if not os.path.isdir(new_files):
+            os.makedirs(new_files)
+        _swap_data(reg, new_db, new_files, tmp_dir)
+
         for k, v in local.items():
             if v is None:
-                reg.con.execute("DELETE FROM settings WHERE key=?", (k,))
+                reg.delete_setting(k)
             else:
-                reg.con.execute("INSERT OR REPLACE INTO settings(key, value) VALUES (?,?)", (k, v))
-        reg.con.commit()
+                reg.set_setting(k, v)
         return manifest, safety
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def _swap_data(reg, new_db, new_files, tmp_dir):
+    """Подменяет базу и папку файлов. Старые убираются переименованием, чтобы их можно было вернуть.
+
+    Переименование папки не удаётся, если какой-то файл открыт в другой программе
+    (Windows) — тогда ничего не меняется и выдаётся понятная ошибка.
+    """
+    old_db = os.path.join(tmp_dir, "old_" + DB_NAME)
+    old_files = os.path.join(tmp_dir, "old_" + FILES_DIR)
+    reg.close()
+    moved_files = moved_db = False
+    try:
+        try:
+            if os.path.exists(reg.files_dir):
+                os.replace(reg.files_dir, old_files)
+                moved_files = True
+        except OSError as e:
+            raise ArchiveError("Не удалось заменить папку с файлами. Закройте открытые документы "
+                               f"реестра (Word, PDF) и повторите.\n{e}") from e
+        os.replace(new_files, reg.files_dir)
+        if os.path.exists(reg.db_path):
+            os.replace(reg.db_path, old_db)
+            moved_db = True
+        shutil.copy2(new_db, reg.db_path)
+    except Exception:
+        # откат: возвращаем прежние данные
+        if moved_db:
+            os.replace(old_db, reg.db_path)
+        if moved_files:
+            if os.path.exists(reg.files_dir):
+                shutil.rmtree(reg.files_dir, ignore_errors=True)
+            os.replace(old_files, reg.files_dir)
+        raise
+    finally:
+        os.makedirs(reg.files_dir, exist_ok=True)
+        reg._open()
 
 
 # ---------------------------------------------------------------- автокопии
@@ -208,7 +252,8 @@ def backup_due(reg, now=None):
         return False
     last = last_backup(reg)
     now = now or dt.datetime.now()
-    return last is None or (now - last) >= dt.timedelta(days=days)
+    # дата из будущего (часы переводили назад) — считаем, что копия нужна
+    return last is None or last > now or (now - last) >= dt.timedelta(days=days)
 
 
 def prune(folder, keep, prefix=ARCHIVE_PREFIX):

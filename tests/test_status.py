@@ -57,3 +57,38 @@ def test_cancelled_in_future_not_yet():
 
 def test_cancelled_without_date():
     assert calc(sign_date=D(2026, 11, 1), term_days=60, cancelled=True)[0] == st.STATUS_CANCELLED
+
+
+def test_first_day_counts_full_term():
+    # подписан сегодня на 30 дней: действует ещё 30 дней (до 11.01 включительно)
+    status, end, left = calc(sign_date=TODAY, term_days=30)
+    assert end == D(2027, 1, 11) and left == 30 and status == st.STATUS_ACTIVE
+
+
+def test_warning_boundary():
+    # ровно warn_days дней до конца — уже «Истекает», на день больше — ещё «Действует»
+    assert calc(sign_date=D(2026, 11, 26), term_days=30, warn_days=14)[0] == st.STATUS_EXPIRING
+    assert calc(sign_date=D(2026, 11, 27), term_days=30, warn_days=14)[0] == st.STATUS_ACTIVE
+
+
+def test_zero_warning_only_last_day():
+    assert calc(sign_date=D(2026, 11, 12), term_days=30, warn_days=0)[0] == st.STATUS_EXPIRING
+    assert calc(sign_date=D(2026, 11, 13), term_days=30, warn_days=0)[0] == st.STATUS_ACTIVE
+
+
+def test_cancel_date_today_is_cancelled():
+    assert calc(sign_date=D(2026, 1, 1), term_days=None, cancelled=True,
+                cancel_date=TODAY)[0] == st.STATUS_CANCELLED
+
+
+def test_cancelled_has_priority_over_expired_and_draft():
+    assert calc(sign_date=D(2020, 1, 1), term_days=10, cancelled=True)[0] == st.STATUS_CANCELLED
+    assert calc(sign_date=None, term_days=10, cancelled=True)[0] == st.STATUS_CANCELLED
+
+
+def test_leap_year_end_date():
+    assert st.end_date(D(2028, 2, 1), 28) == D(2028, 2, 29)
+
+
+def test_every_status_has_valid_flag_defined():
+    assert set(st.VALID_STATUSES) <= set(st.ALL_STATUSES)
