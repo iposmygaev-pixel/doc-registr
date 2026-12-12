@@ -1,6 +1,7 @@
 """Главное окно: список видов документов слева, таблица справа, поиск, напоминание."""
 import html
 import json
+import os
 
 from PySide6.QtCore import QSortFilterProxyModel, Qt, QTimer
 from PySide6.QtGui import QAction, QBrush, QColor, QKeySequence, QStandardItemModel
@@ -11,13 +12,14 @@ from PySide6.QtWidgets import (
 )
 
 from .. import APP_NAME, __version__
-from .. import archive
+from .. import archive, report
 from .. import status as st
 from ..formats import fmt_date, natural_key, parse_number
 from ..storage import FILTER_VALID, ROLE_ATTACH, ROLE_SIGNED, ROLE_SOURCE, filter_documents, reminders
 from .common import STATUS_COLORS, SortItem, open_path
 from .doc_dialog import DocDialog
 from .files_dialog import FilesCheckDialog
+from .report_dialog import ReportDialog
 from .settings_dialog import SettingsDialog
 from .trash_dialog import TrashDialog
 
@@ -75,6 +77,8 @@ class MainWindow(QMainWindow):
         spacer = QWidget()
         spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         tb.addWidget(spacer)
+        tb.addAction(self.act_report)
+        tb.addSeparator()
         tb.addAction(self.act_export)
         tb.addAction(self.act_import)
 
@@ -154,9 +158,13 @@ class MainWindow(QMainWindow):
                                        "(резервная копия или перенос на другой компьютер)")
         self.act_import = self._action("Импорт базы…", self.import_archive, "Ctrl+I",
                                        "Загрузить базу из zip-архива (текущие данные будут заменены)")
+        self.act_report = self._action("Отчёт в Excel…", self.export_report, "Ctrl+R",
+                                       "Сохранить реестр, сводку по статусам и сроки в файл Excel")
 
         mb = self.menuBar()
         m = mb.addMenu("Файл")
+        m.addAction(self.act_report)
+        m.addSeparator()
         m.addAction(self.act_export)
         m.addAction(self.act_import)
         m.addAction(self._action("Открыть папку резервных копий", self.open_backup_dir))
@@ -515,6 +523,59 @@ class MainWindow(QMainWindow):
         except Exception as e:      # обслуживание не должно мешать работе
             self.statusBar().showMessage(f"Обслуживание при запуске не выполнено: {e}", 15000)
         self.remind()
+
+    # ---------- отчёт ----------
+    def shown_documents(self):
+        """Документы в том порядке, в каком они сейчас показаны в таблице."""
+        by_id = {d.id: d for d in self.reg.documents()}
+        out = []
+        for r in range(self.proxy.rowCount()):
+            src = self.proxy.mapToSource(self.proxy.index(r, COL_TYPE))
+            d = by_id.get(self.model.item(src.row(), COL_TYPE).data(Qt.UserRole))
+            if d:
+                out.append(d)
+        return out
+
+    def shown_scope(self):
+        """Описание отбора в таблице словами: вид, поиск, статус."""
+        it = self.nav.currentItem()
+        parts = [it.data(Qt.UserRole + 1) if it and it.data(Qt.UserRole) else "все виды"]
+        if self.search.text().strip():
+            parts.append(f"поиск «{self.search.text().strip()}»")
+        if self.status_cb.currentData():
+            parts.append(f"статус «{self.status_cb.currentText()}»")
+        return ", ".join(parts)
+
+    def export_report(self):
+        shown = self.shown_documents()
+        dlg = ReportDialog(len(self.reg.documents()), len(shown), self.shown_scope(),
+                           self.reg.setting("report_open", "1") == "1", self)
+        if not dlg.exec():
+            return
+        self.reg.set_setting("report_open", "1" if dlg.open_after.isChecked() else "0")
+        folder = self.reg.setting("report_dir") or ""
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Отчёт в Excel", os.path.join(folder, report.default_name()), "Книга Excel (*.xlsx)")
+        if not path:
+            return
+        if not path.lower().endswith(".xlsx"):
+            path += ".xlsx"
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            if dlg.only_shown:
+                n = report.build_report(self.reg, path, shown, scope=self.shown_scope())
+            else:
+                n = report.build_report(self.reg, path)
+        except report.ReportError as e:
+            QMessageBox.warning(self, "Отчёт в Excel", str(e))
+            return
+        finally:
+            QApplication.restoreOverrideCursor()
+        self.reg.set_setting("report_dir", os.path.dirname(path))
+        if dlg.open_after.isChecked():
+            open_path(path)
+        else:
+            self.statusBar().showMessage(f"Отчёт сохранён ({n} док.): {path}", 15000)
 
     # ---------- архивы ----------
     def export_archive(self):

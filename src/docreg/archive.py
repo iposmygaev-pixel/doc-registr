@@ -26,7 +26,7 @@ SAFETY_PREFIX = "before_import_"
 ARCHIVE_FORMAT = 2
 
 # Настройки, которые относятся к конкретному компьютеру и не переносятся при восстановлении
-LOCAL_SETTINGS = ("backup_dir", "backup_every_days", "backup_keep", "last_backup_at")
+LOCAL_SETTINGS = ("backup_dir", "backup_every_days", "backup_keep", "last_backup_at", "report_dir")
 
 DEFAULT_EVERY_DAYS = 7
 DEFAULT_KEEP = 10

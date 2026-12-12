@@ -320,3 +320,51 @@ def test_settings_trash_days(qapp, reg, no_dialogs):
     dlg.trash_days.setValue(0)
     dlg.accept_settings()
     assert reg.trash_days == 0
+
+
+# ---------------------------------------------------------------- отчёт в Excel
+def test_export_report_shown_documents(qapp, reg, type_ids, tmp_path, monkeypatch, no_dialogs):
+    from openpyxl import load_workbook
+    from PySide6.QtWidgets import QFileDialog
+    from docreg.ui import main_window as mw
+    from docreg.ui.report_dialog import ReportDialog
+
+    t = type_ids["Приказ"]
+    for n in ("П-10", "П-2"):
+        reg.save_document(None, make_values(t, n, "2026-01-01"), {})
+    reg.save_document(None, make_values(type_ids["Письмо"], "ПС-1"), {})
+    win = MainWindow(reg)
+    row = next(i for i in range(win.nav.count()) if win.nav.item(i).data(Qt.UserRole) == t)
+    win.nav.setCurrentRow(row)
+    win.view.sortByColumn(COL_NUMBER, Qt.AscendingOrder)
+    assert [d.number for d in win.shown_documents()] == ["П-2", "П-10"]
+    assert win.shown_scope() == "Приказ"
+    win.search.setText("10")
+    assert win.shown_scope() == "Приказ, поиск «10»"
+    win.search.clear()
+
+    created = []
+
+    def fake_exec(self):
+        created.append(self)
+        assert self.rb_shown.isChecked() and self.rb_shown.isEnabled()
+        self.open_after.setChecked(False)
+        return 1
+
+    out = tmp_path / "отчёт"                      # без расширения — программа добавит .xlsx
+    monkeypatch.setattr(ReportDialog, "exec", fake_exec)
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", staticmethod(lambda *a, **k: (str(out), "")))
+    opened = []
+    monkeypatch.setattr(mw, "open_path", lambda p: opened.append(p))
+    win.export_report()
+    ws = load_workbook(str(out) + ".xlsx")["Реестр"]
+    assert [r[1] for r in ws.iter_rows(min_row=5, values_only=True)] == ["П-2", "П-10"]
+    assert opened == [] and reg.setting("report_open") == "0"
+    assert reg.setting("report_dir") == str(tmp_path)
+    win.close()
+
+
+def test_report_dialog_without_filter(qapp):
+    from docreg.ui.report_dialog import ReportDialog
+    dlg = ReportDialog(5, 5, "все виды")
+    assert dlg.rb_all.isChecked() and not dlg.rb_shown.isEnabled() and not dlg.only_shown
