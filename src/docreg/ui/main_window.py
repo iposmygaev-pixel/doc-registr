@@ -5,7 +5,7 @@ import json
 from PySide6.QtCore import QSortFilterProxyModel, Qt, QTimer
 from PySide6.QtGui import QAction, QBrush, QColor, QKeySequence, QStandardItemModel
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QComboBox, QFileDialog, QInputDialog, QLabel, QLineEdit,
+    QAbstractItemView, QApplication, QComboBox, QFileDialog, QLabel, QLineEdit,
     QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox, QSizePolicy, QSplitter,
     QTableView, QToolBar, QVBoxLayout, QWidget,
 )
@@ -17,7 +17,9 @@ from ..formats import fmt_date, natural_key, parse_number
 from ..storage import FILTER_VALID, ROLE_ATTACH, ROLE_SIGNED, ROLE_SOURCE, filter_documents, reminders
 from .common import STATUS_COLORS, SortItem, open_path
 from .doc_dialog import DocDialog
+from .files_dialog import FilesCheckDialog
 from .settings_dialog import SettingsDialog
+from .trash_dialog import TrashDialog
 
 
 # Номера базовых столбцов таблицы
@@ -52,6 +54,7 @@ class MainWindow(QMainWindow):
         tb.addAction(self.act_new)
         tb.addAction(self.act_open)
         tb.addAction(self.act_delete)
+        tb.addAction(self.act_trash)
         tb.addSeparator()
         tb.addWidget(QLabel("  Найти: "))
         self.search = QLineEdit()
@@ -119,6 +122,11 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(splitter)
         self._width_timer = QTimer(self, singleShot=True, interval=600, timeout=self._save_widths)
         self._loading = False
+        # предупреждение о проблемах с файлами — постоянно справа в строке состояния
+        self.files_warn = QLabel()
+        self.files_warn.setStyleSheet("QLabel { color: #9b1c1c; }")
+        self.files_warn.setVisible(False)
+        self.statusBar().addPermanentWidget(self.files_warn)
         self.rebuild_tabs()
 
     # ---------- меню ----------
@@ -137,8 +145,10 @@ class MainWindow(QMainWindow):
                                     "Добавить документ выбранного слева вида")
         self.act_open = self._action("Открыть", self.open_doc, None,
                                      "Открыть карточку выбранного документа")
-        self.act_delete = self._action("Удалить", self.delete_doc, None,
-                                       "Удалить выбранный документ вместе с файлами")
+        self.act_delete = self._action("Удалить", self.delete_doc, "Del",
+                                       "Перенести выбранный документ в корзину (его можно восстановить)")
+        self.act_trash = self._action("Корзина", self.open_trash, None,
+                                      "Удалённые документы: восстановить или удалить навсегда")
         self.act_export = self._action("Экспорт базы…", self.export_archive, "Ctrl+E",
                                        "Сохранить всю базу с файлами в один zip-архив "
                                        "(резервная копия или перенос на другой компьютер)")
@@ -154,7 +164,7 @@ class MainWindow(QMainWindow):
         m.addAction(self._action("Выход", self.close, "Ctrl+Q"))
 
         m = mb.addMenu("Документ")
-        for a in (self.act_new, self.act_open, self.act_delete):
+        for a in (self.act_new, self.act_open, self.act_delete, self.act_trash):
             m.addAction(a)
         m.addSeparator()
         m.addAction(self._action("Найти…", lambda: self.search.setFocus(), "Ctrl+F"))
@@ -163,6 +173,8 @@ class MainWindow(QMainWindow):
         m.addAction(self._action("Настройки…", self.settings, None,
                                  "Срок предупреждения, виды документов, свои поля, резервные копии"))
         m.addAction(self._action("Показать истекающие документы", lambda: self.remind(force=True)))
+        m.addAction(self._action("Проверить файлы…", self.check_files, None,
+                                 "Найти отсутствующие файлы и лишние файлы в папке данных"))
 
         m = mb.addMenu("Справка")
         m.addAction(self._action("Где хранятся данные", self.show_data_location))
@@ -287,6 +299,8 @@ class MainWindow(QMainWindow):
         else:
             self.view.sortByColumn(COL_SIGN, Qt.DescendingOrder)
         self._select_id(keep_id)
+        n_trash = self.reg.trash_count()
+        self.act_trash.setText(f"Корзина ({n_trash})" if n_trash else "Корзина")
         self._update_status(all_docs)
         self._update_nav_counts(all_docs)
         self._loading = False
@@ -413,19 +427,35 @@ class MainWindow(QMainWindow):
         if not doc_id:
             return
         d = self.reg.document(doc_id)
-        if d is None:
+        if d is None or d.in_trash:
             self.refresh()
             return
-        text, ok = QInputDialog.getText(
-            self, "Удаление документа",
-            f"Будет удалён документ «{d.label}» и все его файлы ({len(d.files)}).\n"
-            f"Это нельзя отменить. Для подтверждения введите номер документа:")
-        if ok:
-            if text.strip().casefold() == d.number.strip().casefold():
-                self.reg.delete_document(doc_id)
-                self.refresh()
-            else:
-                QMessageBox.information(self, "Удаление", "Номер не совпал — документ не удалён.")
+        text = f"Перенести в корзину документ «{d.label}»?"
+        cancels = self.reg.cancels_of(doc_id)
+        if cancels:
+            text += (f"\n\nОн отменяет другие документы ({len(cancels)}). Пока он в корзине, "
+                     "они снова считаются действующими.")
+        text += "\n\nДокумент можно восстановить из корзины вместе с файлами и историей."
+        if QMessageBox.question(self, "Удаление документа", text) != QMessageBox.Yes:
+            return
+        self.reg.trash_document(doc_id)
+        self.refresh()
+
+    def open_trash(self):
+        dlg = TrashDialog(self.reg, self)
+        dlg.exec()
+        self.refresh()
+
+    def check_files(self):
+        dlg = FilesCheckDialog(self.reg, self)
+        dlg.exec()
+        self._show_files_warning(dlg.result_check)
+        self.refresh()
+
+    def _show_files_warning(self, chk):
+        n = len(chk.missing) if chk else 0
+        self.files_warn.setText(f"Не найдено файлов: {n} (Сервис → Проверить файлы)  ")
+        self.files_warn.setVisible(n > 0)
 
     def _row_menu(self, pos):
         doc_id = self.selected_id()
@@ -442,7 +472,7 @@ class MainWindow(QMainWindow):
             a.setEnabled(bool(f))
         menu.addAction("Открыть папку документа", lambda: open_path(self.reg.doc_folder(doc_id)))
         menu.addSeparator()
-        menu.addAction("Удалить…", self.delete_doc)
+        menu.addAction("Удалить в корзину…", self.delete_doc)
         menu.exec(self.view.viewport().mapToGlobal(pos))
 
     def settings(self):
@@ -469,7 +499,7 @@ class MainWindow(QMainWindow):
         QMessageBox.information(self, "Сроки документов", "<br>".join(lines))
 
     def startup(self):
-        """Действия после открытия окна: автоматический архив и напоминание."""
+        """Действия после открытия окна: архив, очистка корзины, проверка файлов, напоминание."""
         if archive.backup_due(self.reg):
             try:
                 path = archive.run_backup(self.reg)
@@ -478,6 +508,12 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(self, "Резервная копия",
                                     f"Не удалось создать автоматическую резервную копию:\n{e}\n\n"
                                     "Проверьте папку резервных копий в настройках.")
+        try:
+            if self.reg.purge_expired_trash():
+                self.refresh()
+            self._show_files_warning(self.reg.check_files())
+        except Exception as e:      # обслуживание не должно мешать работе
+            self.statusBar().showMessage(f"Обслуживание при запуске не выполнено: {e}", 15000)
         self.remind()
 
     # ---------- архивы ----------
@@ -554,7 +590,8 @@ class MainWindow(QMainWindow):
             f"Папка данных:\n{self.reg.data_dir}\n\n"
             "• registry.db — база реестра\n"
             "• files — прикреплённые файлы (по папке на документ)\n"
-            "• backup — резервные копии\n\n"
+            "• backup — резервные копии\n"
+            "• lost_files — файлы, убранные при проверке файлов\n\n"
             f"Папка резервных копий (архивы):\n{archive.backup_dir(self.reg)}")
 
     def about(self):

@@ -17,7 +17,9 @@
 | `docreg/ui/common.py` | Цвета статусов, работа с датами Qt, открытие файлов системой |
 | `docreg/ui/main_window.py` | `MainWindow`: список видов документов слева (`QListWidget` в `QSplitter`), таблица (`QStandardItemModel` + `QSortFilterProxyModel`), поиск, фильтр, меню столбцов, напоминание |
 | `docreg/ui/doc_dialog.py` | `DocDialog`: карточка с вкладками «Документ», «Файлы», «История», блокировка, описание изменений для истории |
-| `docreg/ui/settings_dialog.py` | `SettingsDialog`: общие настройки, виды документов, свои поля |
+| `docreg/ui/settings_dialog.py` | `SettingsDialog`: общие настройки (в т.ч. срок хранения в корзине), виды документов, свои поля, резервные копии |
+| `docreg/ui/trash_dialog.py` | `TrashDialog`: документы в корзине (восстановить, удалить навсегда, очистить) и журнал удалений |
+| `docreg/ui/files_dialog.py` | `FilesCheckDialog`: результат `Registry.check_files()`, удаление записей об отсутствующих файлах, перенос лишних в `lost_files` |
 | `docreg/app.py` | Создаёт `QApplication`, открывает `Registry`, показывает главное окно, записывает непредвиденные ошибки в `data/error.log` |
 
 Зависимости идут в одну сторону: `ui` → `archive` → `storage` → `status`, `formats`.
@@ -44,18 +46,40 @@ fields(id, name, kind, type_id NULL, sort)   — свои поля; type_id NULL
 documents(id, type_id, number, sign_date, term_days NULL,
           subject, responsible, note,
           cancelled_by → documents.id, cancel_other, cancel_date,
-          locked, created_at, updated_at)
+          locked, created_at, updated_at,
+          deleted_at NULL, deleted_by NULL)     — deleted_at задан = документ в корзине
 custom_values(doc_id, field_id, value)       — значения своих полей
 files(id, doc_id, role, orig_name, stored_path, added_at, added_by)
                                              — role: source | signed | attachment
 history(id, doc_id, ts, user, action, details)
+deletion_log(id, ts, user, doc_label, details) — документы, удалённые навсегда
 ```
 
 - Даты хранятся как текст ISO (`YYYY-MM-DD`).
 - `kind` у своего поля: `text`, `number`, `date` или `check`.
 - `stored_path` хранится относительно `data/` и всегда с «/», поэтому папку можно переносить между Windows и Mac. `abs_path()` понимает и «\\» из старых баз.
-- Версия схемы — `PRAGMA user_version` (`SCHEMA_VERSION`). Миграции — в `Registry._migrate()`. Версия 1: замена «\\» на «/» в `files.stored_path`.
+- Версия схемы — `PRAGMA user_version` (`SCHEMA_VERSION`). Миграции — в `Registry._migrate()`. Версия 1: замена «\\» на «/» в `files.stored_path`. Версия 2: столбцы корзины `documents.deleted_at`, `deleted_by` (`_add_column` с проверкой наличия).
 - Внешние ключи включены (`PRAGMA foreign_keys = ON`). При удалении документа удаляются его файлы, история и значения полей, а ссылки «отменён документом» на него обнуляются.
+
+## Корзина
+
+- `trash_document()` ставит `deleted_at`/`deleted_by` и пишет в историю. Файлы и история не трогаются.
+- `documents()`, `cancels_of()`, `find_number()`, `responsibles()` корзину не видят; `document(id)` возвращает и документ из корзины (`doc.in_trash`); `trash()` — содержимое корзины.
+- Документ в корзине нельзя изменить и нельзя прикрепить к нему файл (`RegistryError`).
+- Ссылка «отменён документом» на документ в корзине сохраняется, но не действует (`Doc.cancel_ref_active = False`): отменённый документ считается действующим, пока отменяющий в корзине.
+- `purge_document()` удаляет навсегда только документ из корзины: строки базы (каскадом файлы, история, значения полей), папку `files/<id>`, обнуляет ссылки на него и пишет строку в `deletion_log`.
+- `purge_expired_trash()` при запуске удаляет документы старше `trash_days` дней (настройка, по умолчанию 30, 0 — выключено).
+- `type_doc_count()` учитывает корзину: вид с документами в корзине удалить нельзя.
+
+## Проверка файлов
+
+`check_files()` возвращает `FileCheck(missing, orphans)`:
+- `missing` — записи `files`, у которых нет файла на диске или путь ведёт за пределы `data/files`;
+- `orphans` — файлы в `data/files`, на которые нет записи. Служебные файлы (`.DS_Store`, `Thumbs.db`, `desktop.ini`, временные `~$…` Word) не учитываются. Пути сравниваются без учёта регистра на Windows и с нормализацией Unicode (macOS может хранить «й» разложенным).
+
+`forget_missing_file()` убирает запись и пишет в историю. `move_orphans()` переносит лишние файлы в `data/lost_files/<ГГГГ-ММ-ДД_ЧЧММСС>/` с сохранением подпапок и удаляет опустевшие папки. Папка `lost_files` в архив не входит.
+
+Если новому документу достался номер записи удалённого и папка `files/<id>` не пустая, она переносится в `lost_files` (`_clear_stale_folder`).
 
 ## Файлы
 
@@ -92,4 +116,6 @@ files/<doc_id>/ — прикреплённые файлы
 
 Если ошибка случится на шагах 1–2, текущие данные не меняются.
 
-**Автокопии:** `MainWindow.startup()` при запуске вызывает `archive.backup_due()`. Если с прошлой копии прошло `backup_every_days` дней (0 — выключено), создаётся `docreg_ГГГГ-ММ-ДД_ЧЧММСС.zip` в папке `backup_dir` (если она недоступна — в `data/backup`). Лишние архивы сверх `backup_keep` удаляются.
+Формат архива (`ARCHIVE_FORMAT`) — 2 с версии 1.2.0 (база с корзиной). Архивы формата 1 принимаются. Число документов в описании — без корзины.
+
+**Автокопии:** `MainWindow.startup()` при запуске вызывает `archive.backup_due()`, затем `purge_expired_trash()` и `check_files()` (при отсутствующих файлах — предупреждение в строке состояния), затем напоминание. Если с прошлой копии прошло `backup_every_days` дней (0 — выключено), создаётся `docreg_ГГГГ-ММ-ДД_ЧЧММСС.zip` в папке `backup_dir` (если она недоступна — в `data/backup`). Лишние архивы сверх `backup_keep` удаляются.

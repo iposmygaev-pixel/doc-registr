@@ -267,7 +267,8 @@ def test_delete_document_removes_everything(reg, type_ids, tmp_path):
     fid = reg.save_field(None, "Поле", "text", None)
     doc_id = reg.save_document(None, make_values(type_ids["Приказ"], "П-1"), {fid: "1"})
     reg.attach(doc_id, ROLE_SIGNED, str(src))
-    reg.delete_document(doc_id)
+    reg.trash_document(doc_id)
+    reg.purge_document(doc_id)
     for table in ("documents", "files", "history", "custom_values"):
         assert reg.con.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
     assert not os.path.exists(os.path.join(reg.files_dir, str(doc_id)))

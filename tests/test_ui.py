@@ -177,3 +177,146 @@ def test_settings_dialog_messages(qapp, reg, monkeypatch, no_dialogs):
     dlg.warn.setValue(3)
     dlg.accept_settings()
     assert reg.warn_days == 3
+
+
+# ---------------------------------------------------------------- корзина и проверка файлов
+from docreg.ui.files_dialog import FilesCheckDialog   # noqa: E402
+from docreg.ui.trash_dialog import TrashDialog        # noqa: E402
+
+
+def test_delete_moves_to_trash(qapp, reg, type_ids, no_dialogs):
+    doc_id = reg.save_document(None, make_values(type_ids["Приказ"], "П-1"), {})
+    win = MainWindow(reg)
+    win._select_id(doc_id)
+    win.delete_doc()
+    assert win.proxy.rowCount() == 0
+    assert reg.document(doc_id).in_trash
+    assert win.act_trash.text() == "Корзина (1)"
+    win.close()
+
+
+def test_delete_cancelled_by_warning(qapp, reg, type_ids, monkeypatch):
+    asked = []
+    monkeypatch.setattr(QMessageBox, "question", staticmethod(lambda *a, **k: asked.append(a[2]) or QMessageBox.No))
+    t = type_ids["Приказ"]
+    new = reg.save_document(None, make_values(t, "П-2", "2026-02-01"), {})
+    reg.save_document(None, make_values(t, "П-1", "2026-01-01", cancelled_by=new), {})
+    win = MainWindow(reg)
+    win._select_id(new)
+    win.delete_doc()
+    assert "снова считаются действующими" in asked[0]
+    assert not reg.document(new).in_trash          # ответили «Нет»
+    win.close()
+
+
+def test_trash_dialog_restore_and_purge(qapp, reg, type_ids, no_dialogs):
+    t = type_ids["Приказ"]
+    a = reg.save_document(None, make_values(t, "П-1"), {})
+    b = reg.save_document(None, make_values(t, "П-2"), {})
+    reg.trash_document(a)
+    reg.trash_document(b)
+    dlg = TrashDialog(reg)
+    assert dlg.table.rowCount() == 2 and dlg.tabs.tabText(0) == "Документы в корзине (2)"
+
+    row_a = next(r for r in range(2) if dlg.table.item(r, 0).data(Qt.UserRole) == a)
+    dlg.table.selectRow(row_a)
+    dlg.restore()
+    assert not reg.document(a).in_trash and dlg.changed and dlg.table.rowCount() == 1
+
+    dlg.table.selectRow(0)
+    dlg.purge()
+    assert reg.document(b) is None and dlg.table.rowCount() == 0
+    assert dlg.log_table.rowCount() == 1
+
+
+def test_trash_dialog_warns_about_duplicate_number(qapp, reg, type_ids, no_dialogs):
+    t = type_ids["Приказ"]
+    a = reg.save_document(None, make_values(t, "П-1"), {})
+    reg.trash_document(a)
+    reg.save_document(None, make_values(t, "п-1"), {})
+    dlg = TrashDialog(reg)
+    dlg.table.selectRow(0)
+    dlg.restore()
+    assert no_dialogs and "номера совпадают" in no_dialogs[-1][1]
+
+
+def test_trash_dialog_empty(qapp, reg, type_ids, no_dialogs):
+    for n in ("1", "2"):
+        reg.trash_document(reg.save_document(None, make_values(type_ids["Письмо"], n), {}))
+    dlg = TrashDialog(reg)
+    dlg.empty()
+    assert reg.trash_count() == 0 and not dlg.b_empty.isEnabled()
+
+
+def test_trashed_document_dialog_read_only(qapp, reg, type_ids, no_dialogs):
+    doc_id = reg.save_document(None, make_values(type_ids["Приказ"], "П-1"), {})
+    reg.trash_document(doc_id)
+    dlg = DocDialog(reg, doc_id=doc_id)
+    assert not dlg.btn_save.isEnabled() and dlg.unlock.isHidden()
+    assert "в корзине" in dlg.windowTitle() and "корзине" in dlg.lock_banner.text()
+
+
+def test_cancel_link_to_trashed_document_kept_on_save(qapp, reg, type_ids, no_dialogs):
+    t = type_ids["Приказ"]
+    new = reg.save_document(None, make_values(t, "П-2", "2026-02-01"), {})
+    old = reg.save_document(None, make_values(t, "П-1", "2026-01-01", cancelled_by=new), {})
+    reg.trash_document(new)
+    dlg = DocDialog(reg, doc_id=old)
+    assert dlg.cancel_cb.currentData() == new
+    dlg.unlock.setChecked(True)
+    dlg.note.setPlainText("правка")
+    dlg.save()
+    assert reg.document(old).cancelled_by == new
+
+
+def test_files_check_dialog(qapp, reg, type_ids, tmp_path, no_dialogs):
+    src = tmp_path / "a.pdf"
+    src.write_text("x")
+    doc_id = reg.save_document(None, make_values(type_ids["Приказ"], "П-1"), {})
+    reg.attach(doc_id, ROLE_SIGNED, str(src))
+    os.remove(reg.abs_path(reg.document(doc_id).file_of(ROLE_SIGNED)))
+    orphan = os.path.join(reg.files_dir, "500", "лишний.txt")
+    os.makedirs(os.path.dirname(orphan))
+    open(orphan, "w").close()
+
+    dlg = FilesCheckDialog(reg)
+    assert dlg.missing.rowCount() == 1 and dlg.orphans.rowCount() == 1
+    assert "Нет на диске: 1" in dlg.summary.text()
+
+    dlg.missing.selectRow(0)
+    dlg.forget_missing()
+    dlg.move_orphans()                 # ничего не выбрано — переносятся все
+    assert dlg.result_check.ok and "Все файлы на месте" in dlg.summary.text()
+    assert dlg.missing_box.isHidden() and dlg.orphans_box.isHidden()
+    assert not os.path.exists(orphan)
+
+
+def test_startup_purges_trash_and_warns_about_files(qapp, reg, type_ids, tmp_path, no_dialogs):
+    import datetime as dt
+    reg.set_setting("backup_every_days", 0)
+    t = type_ids["Приказ"]
+    old = reg.save_document(None, make_values(t, "старый"), {})
+    reg.trash_document(old)
+    with reg.con:
+        reg.con.execute("UPDATE documents SET deleted_at=? WHERE id=?",
+                        ((dt.datetime.now() - dt.timedelta(days=40)).strftime("%Y-%m-%d %H:%M:%S"), old))
+    src = tmp_path / "a.pdf"
+    src.write_text("x")
+    doc_id = reg.save_document(None, make_values(t, "П-1"), {})
+    reg.attach(doc_id, ROLE_SIGNED, str(src))
+    os.remove(reg.abs_path(reg.document(doc_id).file_of(ROLE_SIGNED)))
+
+    win = MainWindow(reg)
+    assert win.files_warn.isHidden()
+    win.startup()
+    assert reg.document(old) is None and win.act_trash.text() == "Корзина"
+    assert not win.files_warn.isHidden() and "Не найдено файлов: 1" in win.files_warn.text()
+    win.close()
+
+
+def test_settings_trash_days(qapp, reg, no_dialogs):
+    dlg = SettingsDialog(reg)
+    assert dlg.trash_days.value() == 30
+    dlg.trash_days.setValue(0)
+    dlg.accept_settings()
+    assert reg.trash_days == 0

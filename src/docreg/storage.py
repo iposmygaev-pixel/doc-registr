@@ -5,13 +5,15 @@ import os
 import shutil
 import sqlite3
 import sys
+import unicodedata
+from dataclasses import dataclass, field
 
 from . import status as st
-from .formats import fmt_date, parse_date, to_posix
+from .formats import fmt_date, fmt_timestamp, parse_date, to_posix
 
 __all__ = [
     "ROLE_SOURCE", "ROLE_SIGNED", "ROLE_ATTACH", "FIELD_KINDS", "DEFAULT_TYPES",
-    "Doc", "Registry", "RegistryError", "filter_documents", "reminders",
+    "Doc", "Registry", "RegistryError", "FileCheck", "filter_documents", "reminders",
     "parse_date", "fmt_date", "app_dir", "current_user",
 ]
 
@@ -29,9 +31,17 @@ FILTER_VALID = "__valid__"
 
 DAILY_BACKUPS_KEEP = 15
 MAX_TERM_DAYS = 36500
+DEFAULT_TRASH_DAYS = 30          # через сколько дней документ удаляется из корзины навсегда
+
+# Папка внутри data/ для файлов, которые не относятся ни к одному документу
+LOST_FILES_DIR = "lost_files"
+
+# Служебные файлы, которые создают Windows, macOS и Word; при проверке файлов не учитываются
+IGNORED_FILES = ("thumbs.db", "desktop.ini")
+IGNORED_PREFIXES = (".", "~$")
 
 # Версия схемы базы (PRAGMA user_version). Повышается вместе с новой миграцией в _migrate().
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 class RegistryError(ValueError):
@@ -75,7 +85,8 @@ CREATE TABLE IF NOT EXISTS documents (
     subject TEXT DEFAULT '', responsible TEXT DEFAULT '', note TEXT DEFAULT '',
     cancelled_by INTEGER REFERENCES documents(id),
     cancel_other TEXT DEFAULT '', cancel_date TEXT,
-    locked INTEGER DEFAULT 0, created_at TEXT, updated_at TEXT);
+    locked INTEGER DEFAULT 0, created_at TEXT, updated_at TEXT,
+    deleted_at TEXT, deleted_by TEXT);
 CREATE TABLE IF NOT EXISTS custom_values (
     doc_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
     field_id INTEGER NOT NULL REFERENCES fields(id) ON DELETE CASCADE,
@@ -89,6 +100,8 @@ CREATE TABLE IF NOT EXISTS history (
     id INTEGER PRIMARY KEY,
     doc_id INTEGER REFERENCES documents(id) ON DELETE CASCADE,
     ts TEXT, user TEXT, action TEXT, details TEXT);
+CREATE TABLE IF NOT EXISTS deletion_log (
+    id INTEGER PRIMARY KEY, ts TEXT, user TEXT, doc_label TEXT, details TEXT);
 """
 
 TEXT_COLS = ("number", "subject", "responsible", "note", "cancel_other")
@@ -102,6 +115,8 @@ class Doc:
         for c in TEXT_COLS:                 # NULL в текстовых столбцах читается как ""
             if getattr(self, c, None) is None:
                 setattr(self, c, "")
+        self.__dict__.setdefault("deleted_at", None)
+        self.__dict__.setdefault("deleted_by", None)
         self.custom = {}
         self.files = []
         self.type_name = ""
@@ -109,15 +124,20 @@ class Doc:
         self.end_date = None
         self.days_left = None
         self.cancelled_by_label = ""
+        self.cancel_ref_active = True   # отменяющий документ из реестра не в корзине
 
     @property
     def label(self):
         return doc_label(self.type_name, self.number, self.sign_date)
 
     @property
+    def in_trash(self):
+        return bool(self.deleted_at)
+
+    @property
     def is_cancelled_mark(self):
-        """Указан отменяющий документ (из реестра или вне его)."""
-        return bool(self.cancelled_by or self.cancel_other.strip())
+        """Указан отменяющий документ: из реестра (и он не в корзине) или вне реестра."""
+        return bool((self.cancelled_by and self.cancel_ref_active) or self.cancel_other.strip())
 
     def file_of(self, role):
         """Последний прикреплённый файл указанной роли."""
@@ -157,6 +177,32 @@ def reminders(docs, recent_days=30):
     return expiring, recent
 
 
+@dataclass
+class FileCheck:
+    """Результат проверки файлов.
+
+    missing — записи о файлах, которых нет на диске: dict(file_id, doc_id, doc_label, in_trash,
+              role, orig_name, path);
+    orphans — файлы в data/files, о которых нет записи в базе (полные пути).
+    """
+    missing: list = field(default_factory=list)
+    orphans: list = field(default_factory=list)
+
+    @property
+    def ok(self):
+        return not self.missing and not self.orphans
+
+
+def _path_key(path):
+    """Ключ для сравнения путей: регистр (Windows) и нормализация Unicode (macOS)."""
+    return unicodedata.normalize("NFC", os.path.normcase(os.path.abspath(path)))
+
+
+def _ignored_file(name):
+    low = name.lower()
+    return low in IGNORED_FILES or name.startswith(IGNORED_PREFIXES)
+
+
 class Registry:
     DOC_COLS = ["type_id", "number", "sign_date", "term_days", "subject", "responsible",
                 "note", "cancelled_by", "cancel_other", "cancel_date"]
@@ -182,11 +228,22 @@ class Registry:
                     self.con.execute("INSERT INTO doc_types(name, sort) VALUES (?,?)", (n, i))
             self._migrate()
 
+    def _has_column(self, table, column):
+        return any(r["name"] == column for r in self.con.execute(f"PRAGMA table_info({table})"))
+
+    def _add_column(self, table, column, decl):
+        """Добавляет столбец, если его нет (миграция без потери данных)."""
+        if not self._has_column(table, column):
+            self.con.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+
     def _migrate(self):
         version = self.con.execute("PRAGMA user_version").fetchone()[0]
         if version < 1:
             # Пути файлов, записанные на Windows, содержали «\» и не открывались на Mac
             self.con.execute("UPDATE files SET stored_path = REPLACE(stored_path, '\\', '/')")
+        # Версия 2: корзина
+        self._add_column("documents", "deleted_at", "TEXT")
+        self._add_column("documents", "deleted_by", "TEXT")
         if version < SCHEMA_VERSION:
             self.con.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
@@ -245,6 +302,14 @@ class Registry:
         except (TypeError, ValueError):
             return 14
 
+    @property
+    def trash_days(self):
+        """Сколько дней документ лежит в корзине до окончательного удаления (0 — не удалять)."""
+        try:
+            return max(0, int(self.setting("trash_days", DEFAULT_TRASH_DAYS)))
+        except (TypeError, ValueError):
+            return DEFAULT_TRASH_DAYS
+
     # ---------- виды документов ----------
     def types(self):
         return self.con.execute("SELECT * FROM doc_types ORDER BY sort, id").fetchall()
@@ -271,12 +336,17 @@ class Registry:
             self.con.execute("UPDATE doc_types SET name=? WHERE id=?", (name, tid))
 
     def type_doc_count(self, tid):
+        """Число документов вида, включая корзину."""
         return self.con.execute("SELECT COUNT(*) FROM documents WHERE type_id=?", (tid,)).fetchone()[0]
 
     def delete_type(self, tid):
         n = self.type_doc_count(tid)
         if n:
-            raise RegistryError(f"В этом виде есть документы ({n}). Сначала перенесите или удалите их.")
+            in_trash = self.con.execute("SELECT COUNT(*) FROM documents WHERE type_id=? AND deleted_at IS NOT NULL",
+                                        (tid,)).fetchone()[0]
+            extra = f", из них в корзине: {in_trash}" if in_trash else ""
+            raise RegistryError(f"В этом виде есть документы ({n}{extra}). "
+                                "Сначала перенесите их или удалите навсегда.")
         with self.con:
             self.con.execute("DELETE FROM fields WHERE type_id=?", (tid,))
             self.con.execute("DELETE FROM doc_types WHERE id=?", (tid,))
@@ -332,6 +402,7 @@ class Registry:
         )
 
     def _load(self, where="", params=(), today=None):
+        """Документы по условию where (по таблице documents d) с файлами, полями и статусом."""
         rows = self.con.execute(
             "SELECT d.*, COALESCE(t.name, '?') AS type_name_ FROM documents d "
             f"LEFT JOIN doc_types t ON t.id = d.type_id {where} ORDER BY d.id", params).fetchall()
@@ -359,48 +430,64 @@ class Registry:
             if r["doc_id"] in by_id:
                 by_id[r["doc_id"]].files.append(dict(r))
 
-        labels = {d.id: d.label for d in docs}
-        missing = {d.cancelled_by for d in docs if d.cancelled_by and d.cancelled_by not in labels}
+        # отменяющие документы: подпись и признак «в корзине»
+        refs = {d.id: (d.label, d.in_trash) for d in docs}
+        missing = {d.cancelled_by for d in docs if d.cancelled_by and d.cancelled_by not in refs}
         for cid in missing:
             r = self.con.execute(
-                "SELECT d.number, d.sign_date, COALESCE(t.name, '?') AS tn FROM documents d "
+                "SELECT d.number, d.sign_date, d.deleted_at, COALESCE(t.name, '?') AS tn FROM documents d "
                 "LEFT JOIN doc_types t ON t.id = d.type_id WHERE d.id=?", (cid,)).fetchone()
             if r:
-                labels[cid] = doc_label(r["tn"], r["number"] or "", r["sign_date"])
+                refs[cid] = (doc_label(r["tn"], r["number"] or "", r["sign_date"]), bool(r["deleted_at"]))
 
         warn = self.warn_days
         for d in docs:
-            self.compute(d, today=today, warn_days=warn)
-            if d.cancelled_by and d.cancelled_by in labels:
-                d.cancelled_by_label = labels[d.cancelled_by]
-            elif d.cancel_other:
+            if d.cancelled_by:
+                label, trashed = refs.get(d.cancelled_by, ("", True))
+                d.cancel_ref_active = not trashed
+                if label:
+                    d.cancelled_by_label = label + (" (в корзине)" if trashed else "")
+            if not d.cancelled_by_label and d.cancel_other:
                 d.cancelled_by_label = d.cancel_other
+            self.compute(d, today=today, warn_days=warn)
         return docs
 
     def documents(self, today=None):
-        return self._load(today=today)
+        """Действующие записи реестра (без корзины)."""
+        return self._load("WHERE d.deleted_at IS NULL", today=today)
+
+    def trash(self, today=None):
+        """Документы в корзине, сначала удалённые последними."""
+        docs = self._load("WHERE d.deleted_at IS NOT NULL", today=today)
+        return sorted(docs, key=lambda d: (d.deleted_at, d.id), reverse=True)
+
+    def trash_count(self):
+        return self.con.execute("SELECT COUNT(*) FROM documents WHERE deleted_at IS NOT NULL").fetchone()[0]
 
     def document(self, doc_id, today=None):
+        """Документ по id, в том числе из корзины (проверяйте doc.in_trash)."""
         docs = self._load("WHERE d.id=?", (doc_id,), today=today)
         return docs[0] if docs else None
 
     def cancels_of(self, doc_id):
-        """Документы, которые отменены документом doc_id."""
-        return self._load("WHERE d.cancelled_by=?", (doc_id,))
+        """Документы (не из корзины), которые отменены документом doc_id."""
+        return self._load("WHERE d.cancelled_by=? AND d.deleted_at IS NULL", (doc_id,))
 
     def find_number(self, type_id, number, exclude_id=None):
-        """Документ этого вида с таким же номером (без учёта регистра) или None."""
+        """Документ этого вида с таким же номером (без учёта регистра) или None. Корзина не учитывается."""
         key = (number or "").strip().casefold()
         if not key:
             return None
-        for r in self.con.execute("SELECT id, number FROM documents WHERE type_id=?", (type_id,)):
+        for r in self.con.execute("SELECT id, number FROM documents WHERE type_id=? AND deleted_at IS NULL",
+                                  (type_id,)):
             if r["id"] != exclude_id and (r["number"] or "").strip().casefold() == key:
                 return self.document(r["id"])
         return None
 
     def responsibles(self):
         rows = self.con.execute(
-            "SELECT DISTINCT responsible FROM documents WHERE COALESCE(responsible, '') <> ''")
+            "SELECT DISTINCT responsible FROM documents "
+            "WHERE COALESCE(responsible, '') <> '' AND deleted_at IS NULL")
         return sorted({r[0].strip() for r in rows if r[0].strip()}, key=str.casefold)
 
     def history(self, doc_id):
@@ -473,6 +560,9 @@ class Registry:
         v = self._normalize(doc_id, values)
         cols = self.DOC_COLS
         now = self.now()
+        new_doc = False
+        if doc_id and self._is_trashed(doc_id):
+            raise RegistryError("Документ в корзине. Сначала восстановите его.")
         with self.con:
             if doc_id:
                 cur = self.con.execute(
@@ -487,6 +577,7 @@ class Registry:
                     f"VALUES ({', '.join('?' * len(cols))}, 1, ?, ?)",
                     [v[c] for c in cols] + [now, now])
                 doc_id = cur.lastrowid
+                new_doc = True
                 self.log(doc_id, "Создан", changes_text)
             for fid, val in (custom or {}).items():
                 if val is None or str(val).strip() == "":
@@ -496,13 +587,95 @@ class Registry:
                     self.con.execute(
                         "INSERT OR REPLACE INTO custom_values(doc_id, field_id, value) VALUES (?,?,?)",
                         (doc_id, fid, str(val).strip()))
+        if new_doc:
+            self._clear_stale_folder(doc_id)
         return doc_id
 
-    def delete_document(self, doc_id):
+    def _is_trashed(self, doc_id):
+        r = self.con.execute("SELECT deleted_at FROM documents WHERE id=?", (doc_id,)).fetchone()
+        return bool(r and r["deleted_at"])
+
+    def _clear_stale_folder(self, doc_id):
+        """SQLite может выдать новому документу номер удалённого. Если от того осталась папка
+        с файлами (не удалилась, потому что файл был открыт), она переносится в lost_files."""
+        folder = os.path.join(self.files_dir, str(int(doc_id)))
+        try:
+            if os.path.isdir(folder) and any(not _ignored_file(n) for n in os.listdir(folder)):
+                target = self._new_lost_dir()
+                shutil.move(folder, os.path.join(target, str(int(doc_id))))
+        except OSError:
+            pass
+
+    # ---------- корзина ----------
+    def trash_document(self, doc_id):
+        """Переносит документ в корзину. Файлы и история сохраняются, документ можно восстановить."""
+        r = self.con.execute("SELECT deleted_at FROM documents WHERE id=?", (doc_id,)).fetchone()
+        if not r:
+            raise RegistryError("Документ не найден.")
+        if r["deleted_at"]:
+            return
+        with self.con:
+            self.con.execute("UPDATE documents SET deleted_at=?, deleted_by=? WHERE id=?",
+                             (self.now(), current_user(), doc_id))
+            self.log(doc_id, "Перемещён в корзину")
+
+    def restore_document(self, doc_id):
+        if not self._is_trashed(doc_id):
+            raise RegistryError("Документа нет в корзине.")
+        with self.con:
+            self.con.execute("UPDATE documents SET deleted_at=NULL, deleted_by=NULL WHERE id=?", (doc_id,))
+            self.log(doc_id, "Восстановлен из корзины")
+
+    def purge_document(self, doc_id, reason="вручную"):
+        """Удаляет документ из корзины навсегда вместе с файлами и историей.
+
+        В журнал удалений записывается, что это был за документ.
+        """
+        d = self.document(doc_id)
+        if d is None:
+            return
+        if not d.in_trash:
+            raise RegistryError("Навсегда можно удалить только документ из корзины.")
+        details = (f"файлов: {len(d.files)}; в корзину: {fmt_timestamp(d.deleted_at)}, "
+                   f"{d.deleted_by or '?'}; удалён навсегда {reason}")
         with self.con:
             self.con.execute("UPDATE documents SET cancelled_by=NULL WHERE cancelled_by=?", (doc_id,))
             self.con.execute("DELETE FROM documents WHERE id=?", (doc_id,))
+            self.con.execute("INSERT INTO deletion_log(ts, user, doc_label, details) VALUES (?,?,?,?)",
+                             (self.now(), current_user(), d.label, details))
         shutil.rmtree(os.path.join(self.files_dir, str(int(doc_id))), ignore_errors=True)
+
+    def empty_trash(self):
+        """Удаляет навсегда всё содержимое корзины. Возвращает число документов."""
+        ids = [r[0] for r in self.con.execute("SELECT id FROM documents WHERE deleted_at IS NOT NULL")]
+        for doc_id in ids:
+            self.purge_document(doc_id, reason="при очистке корзины")
+        return len(ids)
+
+    def purge_expired_trash(self, now=None):
+        """Удаляет документы, пролежавшие в корзине дольше trash_days. Возвращает их число."""
+        days = self.trash_days
+        if days <= 0:
+            return 0
+        now = now or dt.datetime.now()
+        limit = (now - dt.timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
+        ids = [r[0] for r in self.con.execute(
+            "SELECT id FROM documents WHERE deleted_at IS NOT NULL AND deleted_at <= ?", (limit,))]
+        for doc_id in ids:
+            self.purge_document(doc_id, reason=f"автоматически (в корзине больше {days} дн.)")
+        return len(ids)
+
+    def trash_expires(self, d):
+        """Дата, когда документ из корзины удалится автоматически, или None."""
+        days = self.trash_days
+        try:
+            deleted = dt.datetime.strptime(d.deleted_at, "%Y-%m-%d %H:%M:%S")
+        except (TypeError, ValueError):
+            return None
+        return (deleted + dt.timedelta(days=days)).date() if days > 0 else None
+
+    def deletion_log(self):
+        return self.con.execute("SELECT * FROM deletion_log ORDER BY id DESC").fetchall()
 
     # ---------- файлы ----------
     def doc_folder(self, doc_id):
@@ -527,8 +700,11 @@ class Registry:
             raise RegistryError(f"Неизвестная роль файла: {role}")
         if not os.path.isfile(src):
             raise FileNotFoundError(f"Файл не найден: {src}")
-        if not self.con.execute("SELECT 1 FROM documents WHERE id=?", (doc_id,)).fetchone():
+        r = self.con.execute("SELECT deleted_at FROM documents WHERE id=?", (doc_id,)).fetchone()
+        if not r:
             raise RegistryError("Документ не найден.")
+        if r["deleted_at"]:
+            raise RegistryError("Документ в корзине. Сначала восстановите его.")
         folder = self.doc_folder(doc_id)
         name = os.path.basename(src)
         base, ext = os.path.splitext(name)
@@ -566,5 +742,95 @@ class Registry:
         if self._inside_files(path):        # путь из чужой базы не должен указывать за пределы files/
             try:
                 os.remove(path)
+            except OSError:
+                pass
+
+    # ---------- проверка файлов ----------
+    def check_files(self):
+        """Сверяет записи о файлах с папкой data/files. Возвращает FileCheck."""
+        result = FileCheck()
+        known = set()
+        rows = self.con.execute(
+            "SELECT f.*, d.number, d.sign_date, d.deleted_at, COALESCE(t.name, '?') AS tn "
+            "FROM files f JOIN documents d ON d.id = f.doc_id "
+            "LEFT JOIN doc_types t ON t.id = d.type_id ORDER BY f.doc_id, f.id").fetchall()
+        for r in rows:
+            path = self.abs_path(r)
+            known.add(_path_key(path))
+            if not (self._inside_files(path) and os.path.isfile(path)):
+                result.missing.append({
+                    "file_id": r["id"], "doc_id": r["doc_id"], "role": r["role"],
+                    "doc_label": doc_label(r["tn"], r["number"] or "", r["sign_date"]),
+                    "in_trash": bool(r["deleted_at"]), "orig_name": r["orig_name"], "path": path,
+                })
+        for root, dirs, names in os.walk(self.files_dir):
+            dirs.sort()
+            for name in sorted(names):
+                if _ignored_file(name):
+                    continue
+                path = os.path.join(root, name)
+                if _path_key(path) not in known:
+                    result.orphans.append(path)
+        return result
+
+    def forget_missing_file(self, file_id):
+        """Убирает запись о файле, которого нет на диске (сам файл не трогается)."""
+        r = self.con.execute("SELECT * FROM files WHERE id=?", (file_id,)).fetchone()
+        if not r:
+            return
+        with self.con:
+            self.con.execute("DELETE FROM files WHERE id=?", (file_id,))
+            self.log(r["doc_id"], "Запись о файле удалена", f"{r['orig_name']}: файл не найден на диске")
+
+    def _new_lost_dir(self):
+        base = os.path.join(self.data_dir, LOST_FILES_DIR, dt.datetime.now().strftime("%Y-%m-%d_%H%M%S"))
+        target, i = base, 2
+        while os.path.exists(target):
+            target = f"{base}_{i}"
+            i += 1
+        os.makedirs(target)
+        return target
+
+    @property
+    def lost_files_dir(self):
+        return os.path.join(self.data_dir, LOST_FILES_DIR)
+
+    def move_orphans(self, paths):
+        """Переносит лишние файлы из data/files в data/lost_files/<дата_время>/, сохраняя подпапки.
+
+        Удаляет опустевшие папки. Возвращает (папка назначения, число перенесённых файлов).
+        Файлы, о которых есть запись в базе, и пути вне data/files не трогаются.
+        """
+        known = {_path_key(self.abs_path(r)) for r in self.con.execute("SELECT stored_path FROM files")}
+        todo = [p for p in paths
+                if self._inside_files(p) and os.path.isfile(p) and _path_key(p) not in known]
+        if not todo:
+            return None, 0
+        target = self._new_lost_dir()
+        moved = 0
+        for p in todo:
+            dst = os.path.join(target, os.path.relpath(p, self.files_dir))
+            try:
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                shutil.move(p, dst)
+                moved += 1
+            except OSError:
+                pass
+        self._remove_empty_dirs()
+        return target, moved
+
+    def _remove_empty_dirs(self):
+        """Удаляет пустые подпапки data/files (служебные файлы вроде .DS_Store не в счёт)."""
+        root_key = _path_key(self.files_dir)
+        for root, _, _ in os.walk(self.files_dir, topdown=False):
+            if _path_key(root) == root_key:
+                continue
+            try:
+                left = os.listdir(root)
+                if any(os.path.isdir(os.path.join(root, n)) or not _ignored_file(n) for n in left):
+                    continue
+                for n in left:
+                    os.remove(os.path.join(root, n))
+                os.rmdir(root)
             except OSError:
                 pass

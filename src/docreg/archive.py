@@ -22,7 +22,8 @@ DB_NAME = "registry.db"
 FILES_DIR = "files"
 ARCHIVE_PREFIX = "docreg_"
 SAFETY_PREFIX = "before_import_"
-ARCHIVE_FORMAT = 1
+# 2 — база с корзиной (documents.deleted_at). Версия 1.1.1 и старше такой архив не принимает.
+ARCHIVE_FORMAT = 2
 
 # Настройки, которые относятся к конкретному компьютеру и не переносятся при восстановлении
 LOCAL_SETTINGS = ("backup_dir", "backup_every_days", "backup_keep", "last_backup_at")
@@ -56,7 +57,7 @@ def export_archive(reg, path):
         reg.con.backup(dst)
         dst.close()
 
-        n_docs = reg.con.execute("SELECT COUNT(*) FROM documents").fetchone()[0]
+        n_docs = _count_documents(reg.con)
         n_files = 0
         with zipfile.ZipFile(part, "w", zipfile.ZIP_DEFLATED) as z:
             z.write(tmp_db, DB_NAME)
@@ -121,6 +122,13 @@ def read_manifest(path):
     return manifest
 
 
+def _count_documents(con):
+    """Число документов без корзины (в базах до версии 1.2 корзины нет)."""
+    cols = {r[1] for r in con.execute("PRAGMA table_info(documents)")}
+    where = " WHERE deleted_at IS NULL" if "deleted_at" in cols else ""
+    return con.execute(f"SELECT COUNT(*) FROM documents{where}").fetchone()[0]
+
+
 def _check_db(db_path):
     """Проверяет, что файл — целая база реестра. Возвращает число документов."""
     try:
@@ -128,7 +136,7 @@ def _check_db(db_path):
         try:
             if con.execute("PRAGMA quick_check").fetchone()[0] != "ok":
                 raise ArchiveError("База в архиве повреждена.")
-            return con.execute("SELECT COUNT(*) FROM documents").fetchone()[0]
+            return _count_documents(con)
         finally:
             con.close()
     except sqlite3.DatabaseError as e:

@@ -34,7 +34,9 @@ def test_delete_clears_cancel_reference(reg, type_ids):
     t = type_ids["Приказ"]
     new = reg.save_document(None, make_values(t, "П-45", "2026-03-10"), {})
     old = reg.save_document(None, make_values(t, "П-07", "2025-05-15", cancelled_by=new), {})
-    reg.delete_document(new)
+    reg.trash_document(new)
+    assert reg.document(old).cancelled_by == new          # в корзине ссылка сохраняется
+    reg.purge_document(new)
     assert reg.document(old).cancelled_by is None
 
 

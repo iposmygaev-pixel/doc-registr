@@ -56,8 +56,12 @@ class DocDialog(QDialog):
         bottom.addWidget(btn_close)
         lay.addLayout(bottom)
 
-        self.locked = bool(self.doc and self.doc.locked)
-        self.unlock.setVisible(self.locked)
+        self.in_trash = bool(self.doc and self.doc.in_trash)
+        self.locked = bool(self.doc and (self.doc.locked or self.in_trash))
+        self.unlock.setVisible(self.locked and not self.in_trash)
+        if self.in_trash:
+            self.lock_banner.setText("Документ в корзине (только просмотр). Чтобы изменить его, "
+                                     "восстановите документ: «Документ → Корзина», кнопка «Восстановить».")
         self._apply_lock()
         self._recalc()
 
@@ -130,7 +134,10 @@ class DocDialog(QDialog):
             if not d or x.id != d.id:
                 self.cancel_cb.addItem(x.label, x.id)
         if d and d.cancelled_by:
-            self.cancel_cb.setCurrentIndex(max(0, self.cancel_cb.findData(d.cancelled_by)))
+            if self.cancel_cb.findData(d.cancelled_by) < 0:
+                # отменяющий документ в корзине: ссылка сохраняется, пока её не сменят
+                self.cancel_cb.addItem(d.cancelled_by_label or f"документ #{d.cancelled_by}", d.cancelled_by)
+            self.cancel_cb.setCurrentIndex(self.cancel_cb.findData(d.cancelled_by))
         self.cancel_cb.currentIndexChanged.connect(self._cancel_doc_changed)
         bf.addRow("Отменён документом из реестра:", self.cancel_cb)
         self.cancel_other = QLineEdit(d.cancel_other if d else "")
@@ -417,6 +424,8 @@ class DocDialog(QDialog):
 
     # ---------- блокировка и сохранение ----------
     def _editable(self):
+        if getattr(self, "in_trash", False):
+            return False
         return not getattr(self, "locked", False) or self.unlock.isChecked()
 
     def _apply_lock(self):
@@ -435,7 +444,9 @@ class DocDialog(QDialog):
             b_open.setEnabled(lbl.property("key") is not None)
         self.btn_save.setEnabled(ed)
         self.lock_banner.setVisible(bool(self.locked) and not ed)
-        if self.locked:
+        if self.in_trash:
+            self.setWindowTitle(self.doc.label + "  — в корзине")
+        elif self.locked:
             self.setWindowTitle(self.doc.label + ("  — редактирование" if ed else "  — только просмотр"))
         self._recalc_enabled_only()
 
