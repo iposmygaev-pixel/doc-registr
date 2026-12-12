@@ -167,6 +167,9 @@ class MainWindow(QMainWindow):
                                     "Добавить документ выбранного слева вида")
         self.act_open = self._action("Открыть", self.open_doc, None,
                                      "Открыть карточку выбранного документа")
+        self.act_based_on = self._action("Создать на основе…", self.new_doc_based_on, "Ctrl+Shift+N",
+                                         "Новый документ с видом, сроком, содержанием, ответственным "
+                                         "и своими полями выбранного документа")
         self.act_delete = self._action("Удалить", self.delete_doc, "Del",
                                        "Перенести выбранный документ в корзину (его можно восстановить)")
         self.act_trash = self._action("Корзина", self.open_trash, None,
@@ -194,7 +197,7 @@ class MainWindow(QMainWindow):
         m.addAction(self._action("Выход", self.close, "Ctrl+Q"))
 
         m = mb.addMenu("Документ")
-        for a in (self.act_new, self.act_open, self.act_delete, self.act_trash):
+        for a in (self.act_new, self.act_based_on, self.act_open, self.act_delete, self.act_trash):
             m.addAction(a)
         m.addSeparator()
         m.addAction(self._action("Найти…", lambda: self.search.setFocus(), "Ctrl+F"))
@@ -446,6 +449,14 @@ class MainWindow(QMainWindow):
         if DocDialog(self.reg, type_id=self.current_type(), parent=self).exec():
             self.refresh()
 
+    def new_doc_based_on(self):
+        doc_id = self.selected_id()
+        if not doc_id:
+            QMessageBox.information(self, "Создать на основе", "Выберите в таблице документ-образец.")
+            return
+        if DocDialog(self.reg, base_id=doc_id, parent=self).exec():
+            self.refresh()
+
     def open_doc(self, index=None):
         doc_id = self.selected_id()
         if not doc_id:
@@ -506,6 +517,7 @@ class MainWindow(QMainWindow):
             return
         menu = QMenu(self)
         menu.addAction("Открыть карточку", self.open_doc)
+        menu.addAction("Создать на основе…", self.new_doc_based_on)
         for role, title in ((ROLE_SOURCE, "Открыть исходник (Word)"), (ROLE_SIGNED, "Открыть подписанный (PDF)")):
             f = d.file_of(role)
             a = menu.addAction(title, lambda f=f: open_path(self.reg.abs_path(f)))

@@ -16,6 +16,7 @@ STATUS_COLORS = {
     st.STATUS_CANCELLED: ("#e6e6e6", "#555555"),
     st.STATUS_DRAFT: ("#f3f0d6", "#6b5d00"),
 }
+WORD_EXTS = (".doc", ".docx", ".rtf", ".odt")
 WORD_FILTER = "Документы Word (*.doc *.docx *.rtf *.odt);;Все файлы (*.*)"
 PDF_FILTER = "PDF (*.pdf);;Все файлы (*.*)"
 DATE_FMT = "dd.MM.yyyy"

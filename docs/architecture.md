@@ -14,6 +14,7 @@
 | `docreg/status.py` | Чистые функции расчёта статуса и даты окончания. Не зависят от Qt и базы, полностью покрыты тестами |
 | `docreg/storage.py` | Класс `Registry`: схема БД и миграции, проверка данных (`RegistryError`), документы, виды, свои поля, файлы, история, настройки, ежедневная копия базы. Класс `Doc`: запись документа и вычисляемые поля. Функции `filter_documents` (поиск, фильтр, отбор по дате и ответственному), `reminders` (напоминание), `effective_extension` и `links_summary` (продление) |
 | `docreg/report.py` | Отчёт в Excel (`openpyxl`): `build_report(reg, path, docs=None, scope=…)`, листы «Реестр», «Сводка», «Сроки». Не зависит от Qt |
+| `docreg/numbering.py` | Шаблоны номеров: `check_pattern`, `render`, `counter_of`, `next_number`. Не зависит от Qt |
 | `docreg/importer.py` | Загрузка из Excel/CSV: `read_table`, `find_header_row`, `guess_mapping`, разбор дат и сроков, `prepare` → `Plan` (что загрузить, какие строки пропущены), `write_template`. Не зависит от Qt |
 | `docreg/archive.py` | Архивы: `export_archive`, `read_manifest`, `import_archive`, автоматические копии (`backup_due`, `run_backup`, `prune`). Не зависит от Qt |
 | `docreg/ui/common.py` | Цвета статусов, работа с датами Qt, открытие файлов системой |
@@ -47,8 +48,10 @@
 
 ```
 settings(key PK, value)                      — настройки, в т.ч. ширина/скрытие столбцов (JSON)
-doc_types(id, name UNIQUE, sort)             — виды документов
-fields(id, name, kind, type_id NULL, sort)   — свои поля; type_id NULL = для всех видов
+doc_types(id, name UNIQUE, sort, num_pattern) — виды документов; num_pattern — шаблон номера
+fields(id, name, kind, type_id NULL, sort, options)
+                                             — свои поля; type_id NULL = для всех видов;
+                                               options — варианты поля «Список», по строке
 documents(id, type_id, number, sign_date, term_days NULL,
           subject, responsible, note,
           cancelled_by → documents.id, cancel_other, cancel_date,
@@ -65,9 +68,9 @@ deletion_log(id, ts, user, doc_label, details) — документы, удал�
 ```
 
 - Даты хранятся как текст ISO (`YYYY-MM-DD`).
-- `kind` у своего поля: `text`, `number`, `date` или `check`.
+- `kind` у своего поля: `text`, `number`, `date`, `check` или `list`. Значение поля «Список» хранится текстом; варианты — `field_options(f)`.
 - `stored_path` хранится относительно `data/` и всегда с «/», поэтому папку можно переносить между Windows и Mac. `abs_path()` понимает и «\\» из старых баз.
-- Версия схемы — `PRAGMA user_version` (`SCHEMA_VERSION`). Миграции — в `Registry._migrate()`. Версия 1: замена «\\» на «/» в `files.stored_path`. Версия 2: столбцы корзины `documents.deleted_at`, `deleted_by` (`_add_column` с проверкой наличия). Версия 3: `files.replaced_at`, `replaced_by` и таблица `doc_links` (создаётся `CREATE TABLE IF NOT EXISTS`).
+- Версия схемы — `PRAGMA user_version` (`SCHEMA_VERSION`). Миграции — в `Registry._migrate()`. Версия 1: замена «\\» на «/» в `files.stored_path`. Версия 2: столбцы корзины `documents.deleted_at`, `deleted_by` (`_add_column` с проверкой наличия). Версия 3: `files.replaced_at`, `replaced_by` и таблица `doc_links` (создаётся `CREATE TABLE IF NOT EXISTS`). Версия 4: `doc_types.num_pattern`, `fields.options`.
 - Внешние ключи включены (`PRAGMA foreign_keys = ON`). При удалении документа удаляются его файлы, история и значения полей, а ссылки «отменён документом» на него обнуляются.
 
 ## Отчёт в Excel
@@ -102,6 +105,17 @@ deletion_log(id, ts, user, doc_label, details) — документы, удал�
 ## Файлы
 
 `Registry.attach()` копирует файл в `data/files/<doc_id>/` с префиксом `исходник_` или `подписан_` (у приложений префикса нет). При совпадении имён добавляет ` (2)`, ` (3)` и так далее. В карточке нового документа файлы до сохранения хранятся в списке `pending_add` и копируются только после записи документа.
+
+## Автонумерация
+
+- Счётчик не хранится: `Registry.next_number(type_id, on_date)` перебирает номера документов вида (включая корзину), выбирает подходящие под шаблон с тем же годом/месяцем (`numbering.counter_of`, без учёта регистра) и берёт наибольший + 1. Поэтому номера не повторяются после удаления, импорта или ручного ввода, а с нового года (если год есть в шаблоне) счёт идёт с 1.
+- `set_type_pattern()` проверяет шаблон (`check_pattern`: ровно одна подстановка `{N}`, только известные подстановки).
+- `DocDialog` подставляет номер в новый документ и пересчитывает его при смене вида или даты подписания, пока номер не изменили вручную (`_auto_number`).
+
+## Карточка: «на основе» и перетаскивание
+
+- `DocDialog(reg, base_id=…)` — новый документ с видом, сроком, содержанием, ответственным и своими полями образца; в историю пишется «на основе …».
+- Перетаскивание обрабатывает сама карточка (`dragEnterEvent`/`dropEvent`): принимаются только локальные файлы и только если карточку можно изменять. Цель определяется по виджету под курсором (`role_boxes`, `att_box`), иначе по расширению (`add_dropped_files`). Файлы попадают в `pending_add` и копируются при сохранении.
 
 ## Версии файлов
 

@@ -15,19 +15,31 @@ from .. import status as st
 from ..formats import fmt_date, fmt_timestamp, format_number, parse_number
 from ..storage import (
     LINK_EXTEND, LINK_KINDS, ROLE_ATTACH, ROLE_SIGNED, ROLE_SOURCE, Doc, RegistryError, extension_text,
-    link_state,
+    field_options, link_state,
 )
-from .common import PDF_FILTER, STATUS_COLORS, WORD_FILTER, iso, make_date_edit, open_path, qdate
+from .common import PDF_FILTER, STATUS_COLORS, WORD_EXTS, WORD_FILTER, iso, make_date_edit, open_path, qdate
 
 
 class DocDialog(QDialog):
-    def __init__(self, reg, doc_id=None, type_id=None, parent=None):
+    def __init__(self, reg, doc_id=None, type_id=None, parent=None, base_id=None):
+        """doc_id — открыть документ; иначе новый документ вида type_id.
+        base_id — новый документ «на основе» другого: копируются вид, срок, содержание,
+        ответственный и свои поля (номер, даты, файлы, отмена и связи — нет)."""
         super().__init__(parent)
         self.reg = reg
         self.doc = reg.document(doc_id) if doc_id else None
+        self.base = reg.document(base_id) if base_id and not self.doc else None
         self.pending_add = []      # [(role, path)] — для нового документа и до сохранения
         self.pending_remove = []   # [file_id]
-        self.setWindowTitle(self.doc.label if self.doc else "Новый документ")
+        self._auto_number = None   # номер, подставленный по шаблону (пока его не меняли вручную)
+        if self.doc:
+            title = self.doc.label
+        elif self.base:
+            title = f"Новый документ на основе: {self.base.label}"
+        else:
+            title = "Новый документ"
+        self.setWindowTitle(title)
+        self.setAcceptDrops(True)
         self.resize(760, 680)
         self.custom_widgets = {}
         self._custom_initial = {}  # {field_id: (значение в базе, значение виджета при открытии)}
@@ -69,24 +81,39 @@ class DocDialog(QDialog):
                                      "восстановите документ: «Документ → Корзина», кнопка «Восстановить».")
         self._apply_lock()
         self._recalc()
+        if not self.doc:
+            self._apply_auto_number()
 
     # ---------- вкладка «Документ» ----------
     def _build_main(self, type_id):
         w = QWidget()
         form = QFormLayout(w)
         d = self.doc
+        b = self.base                     # «создать на основе»: реквизиты для нового документа
 
         self.type_cb = QComboBox()
         for t in self.reg.types():
             self.type_cb.addItem(t["name"], t["id"])
-        sel = d.type_id if d else type_id
+        sel = d.type_id if d else (b.type_id if b else type_id)
         if sel:
             self.type_cb.setCurrentIndex(max(0, self.type_cb.findData(sel)))
         self.type_cb.currentIndexChanged.connect(self._rebuild_custom)
         form.addRow("Вид документа:", self.type_cb)
 
+        row = QHBoxLayout()
         self.number = QLineEdit(d.number if d else "")
-        form.addRow("Номер:", self.number)
+        self.b_next_number = QPushButton("Номер по шаблону")
+        self.b_next_number.setToolTip("Подставить следующий номер по шаблону вида документа")
+        self.b_next_number.clicked.connect(lambda: self._apply_auto_number(force=True))
+        row.addWidget(self.number, 1)
+        row.addWidget(self.b_next_number)
+        form.addRow("Номер:", row)
+        self.number_hint = QLabel()
+        self.number_hint.setStyleSheet("color: gray;")
+        self.number_hint.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        form.addRow("", self.number_hint)
+        self.b_next_number.setVisible(False)
+        self.number_hint.setVisible(False)
 
         row = QHBoxLayout()
         self.signed = QCheckBox("Подписан")
@@ -104,8 +131,9 @@ class DocDialog(QDialog):
         self.term = QSpinBox()
         self.term.setRange(1, 36500)
         self.term.setSuffix(" кал. дн.")
-        self.term.setValue(d.term_days if d and d.term_days else 30)
-        self.permanent.setChecked(bool(d and not d.term_days))
+        src = d or b
+        self.term.setValue(src.term_days if src and src.term_days else 30)
+        self.permanent.setChecked(bool(src and not src.term_days))
         row.addWidget(self.term)
         row.addWidget(self.permanent)
         row.addStretch()
@@ -116,11 +144,11 @@ class DocDialog(QDialog):
         self.calc_label.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         form.addRow("", self.calc_label)
 
-        self.subject = QPlainTextEdit(d.subject if d else "")
+        self.subject = QPlainTextEdit(src.subject if src else "")
         self.subject.setFixedHeight(64)
         form.addRow("Краткое содержание:", self.subject)
 
-        self.responsible = QLineEdit(d.responsible if d else "")
+        self.responsible = QLineEdit(src.responsible if src else "")
         completer = QCompleter(self.reg.responsibles(), self.responsible)
         completer.setCaseSensitivity(Qt.CaseInsensitive)
         self.responsible.setCompleter(completer)
@@ -172,6 +200,10 @@ class DocDialog(QDialog):
         for sig in (self.signed.toggled, self.permanent.toggled, self.has_cancel_date.toggled):
             sig.connect(self._recalc)
         self.sign_date.dateChanged.connect(self._recalc)
+        if not d:
+            self.type_cb.currentIndexChanged.connect(lambda: self._apply_auto_number())
+            self.sign_date.dateChanged.connect(lambda: self._apply_auto_number())
+            self.signed.toggled.connect(lambda: self._apply_auto_number())
         self.term.valueChanged.connect(self._recalc)
         self.cancel_other.textChanged.connect(self._recalc)
         self.cancel_date.dateChanged.connect(self._recalc)
@@ -185,7 +217,8 @@ class DocDialog(QDialog):
         self._custom_initial = {}
         fields = self.reg.fields(self.type_cb.currentData())
         for f in fields:
-            val = old.get(f["id"], self.doc.custom.get(f["id"]) if self.doc else None)
+            src = self.doc or getattr(self, "base", None)
+            val = old.get(f["id"], src.custom.get(f["id"]) if src else None)
             kind = f["kind"]
             if kind == "number":
                 wdg = QDoubleSpinBox()
@@ -210,6 +243,15 @@ class DocDialog(QDialog):
             elif kind == "check":
                 wdg = QCheckBox()
                 wdg.setChecked(val in ("1", "True", True))
+            elif kind == "list":
+                wdg = QComboBox()
+                wdg.addItem("", "")
+                for opt in field_options(f):
+                    wdg.addItem(opt, opt)
+                if val and wdg.findData(val) < 0:
+                    # значение, которого нет среди вариантов (вариант убрали или тип поля поменяли)
+                    wdg.addItem(f"{val} (нет в списке)", val)
+                wdg.setCurrentIndex(max(0, wdg.findData(val or "")))
             else:
                 wdg = QLineEdit(val or "")
             wdg.kind = kind
@@ -241,6 +283,8 @@ class DocDialog(QDialog):
             return iso(w.de.date()) if w.chk.isChecked() else ""
         if w.kind == "check":
             return "1" if w.isChecked() else ""
+        if w.kind == "list":
+            return w.currentData() or ""
         return w.text().strip()
 
     def _cancel_doc_changed(self):
@@ -265,6 +309,26 @@ class DocDialog(QDialog):
             "cancel_other": self.cancel_other.text().strip(),
             "cancel_date": iso(self.cancel_date.date()) if self.has_cancel_date.isChecked() else None,
         }
+
+    def _number_date(self):
+        return iso(self.sign_date.date()) if self.signed.isChecked() else None
+
+    def _apply_auto_number(self, force=False):
+        """Подставляет следующий номер по шаблону вида, если номер пуст или ещё не меняли вручную."""
+        tid = self.type_cb.currentData()
+        pattern = self.reg.type_pattern(tid) if tid else ""
+        nxt = self.reg.next_number(tid, self._number_date()) if pattern else None
+        self.b_next_number.setVisible(bool(pattern) and not self.doc)
+        cur = self.number.text().strip()
+        if nxt and (force or not cur or cur == self._auto_number):
+            self.number.setText(nxt)
+            self._auto_number = nxt
+        elif not nxt and cur and cur == self._auto_number:
+            self.number.clear()            # у нового вида нет шаблона: подставленный номер убираем
+            self._auto_number = None
+        if pattern and not self.doc:
+            self.number_hint.setText(f"по шаблону {pattern}; номер можно изменить")
+        self.number_hint.setVisible(bool(pattern) and not self.doc)
 
     def _recalc(self):
         self.sign_date.setEnabled(self.signed.isChecked() and self._editable())
@@ -292,9 +356,12 @@ class DocDialog(QDialog):
         w = QWidget()
         lay = QVBoxLayout(w)
         self.slot_widgets = {}
+        self.role_boxes = {}
         for role, title, flt in ((ROLE_SOURCE, "Исходник (Word)", WORD_FILTER),
                                  (ROLE_SIGNED, "Подписанный документ (PDF)", PDF_FILTER)):
             box = QGroupBox(title)
+            box.setToolTip("Файл можно перетащить сюда мышью")
+            self.role_boxes[role] = box
             h = QHBoxLayout(box)
             lbl = QLabel()
             lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
@@ -311,6 +378,8 @@ class DocDialog(QDialog):
             lay.addWidget(box)
 
         box = QGroupBox("Приложения и прочие файлы")
+        box.setToolTip("Файлы можно перетащить сюда мышью")
+        self.att_box = box
         v = QVBoxLayout(box)
         self.att_list = QListWidget()
         self.att_list.itemDoubleClicked.connect(lambda it: self._open_item(it.data(Qt.UserRole)))
@@ -352,6 +421,9 @@ class DocDialog(QDialog):
         h.addStretch()
         v.addLayout(h)
         lay.addWidget(self.versions_box)
+        hint = QLabel("Файлы можно перетащить в карточку мышью из Проводника или Finder.")
+        hint.setStyleSheet("color: gray;")
+        lay.addWidget(hint)
         self.tabs.addTab(w, "Файлы")
         self._refresh_files()
 
@@ -394,8 +466,11 @@ class DocDialog(QDialog):
 
     def _pick(self, role, flt):
         path, _ = QFileDialog.getOpenFileName(self, "Выберите файл", "", flt)
-        if not path:
-            return
+        if path:
+            self._set_role_file(role, path)
+            self._refresh_files()
+
+    def _set_role_file(self, role, path):
         # ранее выбранный, но не сохранённый файл этой роли заменяется;
         # сохранённый станет прежней версией при сохранении карточки
         for key, r, _ in self._current_files():
@@ -403,6 +478,65 @@ class DocDialog(QDialog):
                 self._drop(key)
         self.pending_add = [p for p in self.pending_add if p[0]]
         self.pending_add.append((role, path))
+
+    # ---------- перетаскивание файлов ----------
+    @staticmethod
+    def _dropped_paths(mime):
+        if not mime.hasUrls():
+            return []
+        return [u.toLocalFile() for u in mime.urls() if u.isLocalFile() and os.path.isfile(u.toLocalFile())]
+
+    def _drop_target(self, pos):
+        """Куда бросили файлы: ROLE_SOURCE / ROLE_SIGNED / ROLE_ATTACH или None (сам решит по типу)."""
+        w = self.childAt(pos)
+        while w is not None and w is not self:
+            for role, box in self.role_boxes.items():
+                if w is box:
+                    return role
+            if w is self.att_box:
+                return ROLE_ATTACH
+            w = w.parentWidget()
+        return None
+
+    def dragEnterEvent(self, event):
+        if self._editable() and self._dropped_paths(event.mimeData()):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event):
+        self.dragEnterEvent(event)
+
+    def dropEvent(self, event):
+        paths = self._dropped_paths(event.mimeData())
+        if not paths or not self._editable():
+            event.ignore()
+            return
+        self.add_dropped_files(paths, self._drop_target(event.position().toPoint()))
+        event.acceptProposedAction()
+
+    def add_dropped_files(self, paths, target=None):
+        """Добавляет брошенные в карточку файлы (до сохранения карточки).
+
+        target задан: на поле исходника или PDF — первый файл туда, остальные в приложения;
+        на приложения — все туда. Не задан: Word-файл становится исходником, PDF — подписанным,
+        если такого файла ещё нет; остальное — приложения.
+        """
+        if not paths:
+            return
+        current = {r for _, r, _ in self._current_files()}
+        rest = list(paths)
+        if target in (ROLE_SOURCE, ROLE_SIGNED):
+            self._set_role_file(target, rest.pop(0))
+        elif target is None:
+            for role, exts in ((ROLE_SOURCE, WORD_EXTS), (ROLE_SIGNED, (".pdf",))):
+                hit = [p for p in rest if os.path.splitext(p)[1].lower() in exts]
+                if role not in current and len(hit) >= 1:
+                    self._set_role_file(role, hit[0])
+                    rest.remove(hit[0])
+        for p in rest:
+            self.pending_add.append((ROLE_ATTACH, p))
+        self.tabs.setCurrentIndex(1)
         self._refresh_files()
 
     def _add_attachments(self):
@@ -621,6 +755,7 @@ class DocDialog(QDialog):
         if not hasattr(self, "btn_save"):
             return
         ed = self._editable()
+        self.b_next_number.setEnabled(ed)
         for wdg in (self.type_cb, self.number, self.signed, self.permanent, self.subject,
                     self.responsible, self.note, self.cancel_cb, self.cancel_other,
                     self.has_cancel_date, self.b_att_add, self.b_att_del):
@@ -656,7 +791,10 @@ class DocDialog(QDialog):
 
     def _describe_changes(self, vals, custom):
         if not self.doc:
-            return "; ".join([f"{self.type_cb.currentText()} № {vals['number']}"] + self._describe_links())
+            first = f"{self.type_cb.currentText()} № {vals['number']}"
+            if self.base:
+                first += f" (на основе {self.base.label})"
+            return "; ".join([first] + self._describe_links())
         names = {"type_id": "Вид", "number": "Номер", "sign_date": "Дата подписания",
                  "term_days": "Срок", "subject": "Содержание", "responsible": "Ответственный",
                  "note": "Примечание", "cancelled_by": "Отменён документом",

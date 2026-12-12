@@ -8,6 +8,7 @@ import sys
 import unicodedata
 from dataclasses import dataclass, field
 
+from . import numbering
 from . import status as st
 from .formats import fmt_date, fmt_timestamp, parse_date, to_posix
 
@@ -15,7 +16,7 @@ __all__ = [
     "ROLE_SOURCE", "ROLE_SIGNED", "ROLE_ATTACH", "FIELD_KINDS", "DEFAULT_TYPES",
     "Doc", "Registry", "RegistryError", "FileCheck", "filter_documents", "reminders",
     "LINK_EXTEND", "LINK_AMEND", "LINK_KINDS", "DATE_FIELDS", "effective_extension",
-    "extension_text", "link_state", "links_summary",
+    "extension_text", "link_state", "links_summary", "field_options",
     "parse_date", "fmt_date", "app_dir", "current_user",
 ]
 
@@ -24,7 +25,7 @@ ROLE_SIGNED = "signed"
 ROLE_ATTACH = "attachment"
 ROLES = (ROLE_SOURCE, ROLE_SIGNED, ROLE_ATTACH)
 
-FIELD_KINDS = {"text": "Текст", "number": "Число", "date": "Дата", "check": "Да/Нет"}
+FIELD_KINDS = {"text": "Текст", "number": "Число", "date": "Дата", "check": "Да/Нет", "list": "Список"}
 
 DEFAULT_TYPES = ["Служебная записка", "Приказ", "Распоряжение", "Письмо", "Протокол"]
 
@@ -51,7 +52,7 @@ IGNORED_FILES = ("thumbs.db", "desktop.ini")
 IGNORED_PREFIXES = (".", "~$")
 
 # Версия схемы базы (PRAGMA user_version). Повышается вместе с новой миграцией в _migrate().
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 
 class RegistryError(ValueError):
@@ -83,10 +84,11 @@ def doc_label(type_name, number, sign_date):
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS doc_types (
-    id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, sort INTEGER DEFAULT 0);
+    id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, sort INTEGER DEFAULT 0,
+    num_pattern TEXT DEFAULT '');
 CREATE TABLE IF NOT EXISTS fields (
     id INTEGER PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'text',
-    type_id INTEGER REFERENCES doc_types(id), sort INTEGER DEFAULT 0);
+    type_id INTEGER REFERENCES doc_types(id), sort INTEGER DEFAULT 0, options TEXT DEFAULT '');
 CREATE TABLE IF NOT EXISTS documents (
     id INTEGER PRIMARY KEY,
     type_id INTEGER NOT NULL REFERENCES doc_types(id),
@@ -278,6 +280,27 @@ def links_summary(d):
     return "; ".join(parts)
 
 
+def field_options(f):
+    """Варианты поля «Список» (строка таблицы fields или dict)."""
+    try:
+        raw = f["options"]
+    except (KeyError, IndexError):
+        raw = ""
+    return [x for x in (raw or "").split("\n") if x.strip()]
+
+
+def _clean_options(options):
+    if isinstance(options, str):
+        options = options.splitlines()
+    out, seen = [], set()
+    for x in options or []:
+        x = str(x).strip()
+        if x and x.casefold() not in seen:
+            seen.add(x.casefold())
+            out.append(x)
+    return out
+
+
 @dataclass
 class FileCheck:
     """Результат проверки файлов.
@@ -348,6 +371,9 @@ class Registry:
         # Версия 3: прежние версии файлов (таблица связей doc_links создаётся в SCHEMA)
         self._add_column("files", "replaced_at", "TEXT")
         self._add_column("files", "replaced_by", "TEXT")
+        # Версия 4: шаблон номера у вида, варианты у поля «Список»
+        self._add_column("doc_types", "num_pattern", "TEXT DEFAULT ''")
+        self._add_column("fields", "options", "TEXT DEFAULT ''")
         if version < SCHEMA_VERSION:
             self.con.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
@@ -439,6 +465,30 @@ class Registry:
         with self.con:
             self.con.execute("UPDATE doc_types SET name=? WHERE id=?", (name, tid))
 
+    def type_pattern(self, tid):
+        r = self.con.execute("SELECT num_pattern FROM doc_types WHERE id=?", (tid,)).fetchone()
+        return (r["num_pattern"] or "") if r else ""
+
+    def set_type_pattern(self, tid, pattern):
+        """Шаблон автонумерации вида (см. numbering). Пустая строка — без автонумерации."""
+        pattern = (pattern or "").strip()
+        err = numbering.check_pattern(pattern)
+        if err:
+            raise RegistryError(err)
+        with self.con:
+            self.con.execute("UPDATE doc_types SET num_pattern=? WHERE id=?", (pattern, tid))
+
+    def next_number(self, type_id, on_date=None, pattern=None):
+        """Следующий номер по шаблону вида на дату on_date (год/месяц) или None, если шаблона нет.
+
+        Учитываются и документы в корзине: их можно восстановить, номер не должен повториться.
+        pattern — проверить другой шаблон (предпросмотр в настройках).
+        """
+        if pattern is None:
+            pattern = self.type_pattern(type_id)
+        numbers = [r[0] for r in self.con.execute("SELECT number FROM documents WHERE type_id=?", (type_id,))]
+        return numbering.next_number(pattern, numbers, parse_date(on_date) or dt.date.today())
+
     def type_doc_count(self, tid):
         """Число документов вида, включая корзину."""
         return self.con.execute("SELECT COUNT(*) FROM documents WHERE type_id=?", (tid,)).fetchone()[0]
@@ -471,23 +521,32 @@ class Registry:
             "SELECT * FROM fields WHERE type_id IS NULL OR type_id=? ORDER BY sort, id",
             (type_id,)).fetchall()
 
-    def save_field(self, fid, name, kind, type_id):
+    def save_field(self, fid, name, kind, type_id, options=None):
+        """options — варианты для поля «Список» (список строк или текст по строке на вариант);
+        None при изменении поля — оставить прежние."""
         name = (name or "").strip()
         if not name:
             raise RegistryError("Укажите название поля.")
         if kind not in FIELD_KINDS:
             raise RegistryError(f"Неизвестный тип значения: {kind}")
+        if options is None and fid:
+            r = self.con.execute("SELECT options FROM fields WHERE id=?", (fid,)).fetchone()
+            opts = (r["options"] or "") if r else ""
+        else:
+            opts = "\n".join(_clean_options(options))
+        if kind == "list" and not opts:
+            raise RegistryError("Для поля «Список» укажите хотя бы один вариант.")
         if type_id is not None and not self.con.execute(
                 "SELECT 1 FROM doc_types WHERE id=?", (type_id,)).fetchone():
             raise RegistryError("Такого вида документов нет.")
         with self.con:
             if fid:
-                self.con.execute("UPDATE fields SET name=?, kind=?, type_id=? WHERE id=?",
-                                 (name, kind, type_id, fid))
+                self.con.execute("UPDATE fields SET name=?, kind=?, type_id=?, options=? WHERE id=?",
+                                 (name, kind, type_id, opts, fid))
                 return fid
             mx = self.con.execute("SELECT COALESCE(MAX(sort),0)+1 FROM fields").fetchone()[0]
-            return self.con.execute("INSERT INTO fields(name, kind, type_id, sort) VALUES (?,?,?,?)",
-                                    (name, kind, type_id, mx)).lastrowid
+            return self.con.execute("INSERT INTO fields(name, kind, type_id, sort, options) VALUES (?,?,?,?,?)",
+                                    (name, kind, type_id, mx, opts)).lastrowid
 
     def delete_field(self, fid):
         with self.con:

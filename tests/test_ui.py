@@ -563,3 +563,142 @@ def test_main_window_load_excel_errors(qapp, reg, tmp_path, monkeypatch, no_dial
     win = MainWindow(reg)
     win.load_excel()
     assert no_dialogs[-1][0] == "warning" and ".xlsx" in no_dialogs[-1][1]
+
+
+# ---------------------------------------------------------------- автонумерация, «на основе», список, перетаскивание
+def test_dialog_auto_number(qapp, reg, type_ids, no_dialogs):
+    t, p = type_ids["Приказ"], type_ids["Письмо"]
+    reg.set_type_pattern(t, "П-{N}/{ГГГГ}")
+    reg.save_document(None, make_values(t, "П-4/2026", "2026-02-01"), {})
+    dlg = DocDialog(reg, type_id=t)
+    dlg.sign_date.setDate(dlg.sign_date.date().fromString("2026-05-01", "yyyy-MM-dd"))
+    assert dlg.number.text() == "П-5/2026" and not dlg.b_next_number.isHidden()
+    assert "П-{N}/{ГГГГ}" in dlg.number_hint.text()
+    dlg.sign_date.setDate(dlg.sign_date.date().fromString("2027-01-15", "yyyy-MM-dd"))
+    assert dlg.number.text() == "П-1/2027"                       # новый год — с единицы
+    dlg.type_cb.setCurrentIndex(dlg.type_cb.findData(p))         # у вида нет шаблона
+    assert dlg.number.text() == "" and dlg.b_next_number.isHidden()
+    dlg.type_cb.setCurrentIndex(dlg.type_cb.findData(t))
+    dlg.number.setText("П-100/2027")                             # вписан вручную — не трогаем
+    dlg.sign_date.setDate(dlg.sign_date.date().fromString("2026-06-01", "yyyy-MM-dd"))
+    assert dlg.number.text() == "П-100/2027"
+    dlg._apply_auto_number(force=True)
+    assert dlg.number.text() == "П-5/2026"
+    dlg.save()
+    assert reg.find_number(t, "П-5/2026")
+    # В карточке сохранённого документа кнопки нет.
+    dlg = DocDialog(reg, doc_id=reg.find_number(t, "П-5/2026").id)
+    assert dlg.b_next_number.isHidden() and dlg.number_hint.isHidden()
+
+
+def test_pattern_dialog(qapp, reg, type_ids, no_dialogs):
+    from docreg.ui.settings_dialog import PatternDialog
+    t = type_ids["Приказ"]
+    dlg = PatternDialog(reg, t, "Приказ")
+    assert "выключена" in dlg.preview.text()
+    dlg.edit.setText("{N:3}")
+    assert dlg.preview.text() == "001"
+    dlg.edit.setText("П-")
+    assert "ровно одна" in dlg.preview.text()
+    dlg._accept()
+    assert no_dialogs and reg.type_pattern(t) == "" and dlg.result() != QDialog.Accepted
+    dlg.edit.setText("П-{N}")
+    dlg._accept()
+    assert reg.type_pattern(t) == "П-{N}" and dlg.result() == QDialog.Accepted
+
+
+def test_settings_list_field(qapp, reg, monkeypatch, no_dialogs):
+    def fill(dlg):
+        dlg.name_edit.setText("Отдел")
+        dlg.kind_cb.setCurrentIndex(dlg.kind_cb.findData("list"))
+        assert not dlg.options_edit.isHidden()
+        dlg.options_edit.setPlainText("Кадры\nIT")
+        return QDialog.Accepted
+    monkeypatch.setattr(QDialog, "exec", fill)
+    s = SettingsDialog(reg)
+    s.add_field()
+    (f,) = reg.fields(all_types=True)
+    assert f["kind"] == "list" and f["options"] == "Кадры\nIT"
+    assert "Кадры, IT" in s.fields_tbl.item(0, 1).text()
+
+
+def test_dialog_list_field(qapp, reg, type_ids, no_dialogs):
+    t = type_ids["Приказ"]
+    fid = reg.save_field(None, "Отдел", "list", None, ["Кадры", "IT"])
+    dlg = DocDialog(reg, type_id=t)
+    cb = dlg.custom_widgets[fid]
+    assert [cb.itemText(i) for i in range(cb.count())] == ["", "Кадры", "IT"]
+    dlg.number.setText("П-1")
+    cb.setCurrentIndex(2)
+    dlg.save()
+    doc_id = reg.find_number(t, "П-1").id
+    assert reg.document(doc_id).custom == {fid: "IT"}
+    reg.save_field(fid, "Отдел", "list", None, ["Кадры"])          # вариант убрали
+    dlg = DocDialog(reg, doc_id=doc_id)
+    assert dlg.custom_widgets[fid].currentText() == "IT (нет в списке)"
+    dlg.unlock.setChecked(True)
+    dlg.subject.setPlainText("x")
+    dlg.save()
+    assert reg.document(doc_id).custom == {fid: "IT"}
+
+
+def test_create_based_on(qapp, reg, type_ids, monkeypatch, no_dialogs):
+    t = type_ids["Распоряжение"]
+    fid = reg.save_field(None, "Отдел", "list", None, ["Кадры", "IT"])
+    reg.set_type_pattern(t, "Р-{N}")
+    base = reg.save_document(None, make_values(t, "Р-1", "2026-01-01", 90, subject="О дежурстве",
+                                               responsible="Иванов", note="только для образца",
+                                               cancel_other="Р-0"), {fid: "IT"})
+    dlg = DocDialog(reg, base_id=base)
+    assert "на основе" in dlg.windowTitle()
+    assert dlg.type_cb.currentData() == t and dlg.number.text() == "Р-2"
+    assert dlg.term.value() == 90 and not dlg.permanent.isChecked()
+    assert dlg.subject.toPlainText() == "О дежурстве" and dlg.responsible.text() == "Иванов"
+    assert dlg.note.toPlainText() == "" and dlg.cancel_other.text() == ""
+    assert dlg.custom_widgets[fid].currentData() == "IT"
+    dlg.save()
+    new = reg.find_number(t, "Р-2")
+    assert new.custom == {fid: "IT"} and new.files == [] and new.cancel_other == ""
+    assert "на основе Распоряжение № Р-1" in reg.history(new.id)[0]["details"]
+
+    win = MainWindow(reg)
+    win.view.selectRow(0)
+    opened = []
+    monkeypatch.setattr(DocDialog, "exec", lambda self: opened.append(self.base.id) or 0)
+    win.new_doc_based_on()
+    assert opened and opened[0] in (base, new.id)
+
+
+def test_drag_and_drop_files(qapp, reg, type_ids, tmp_path, no_dialogs):
+    from PySide6.QtCore import QMimeData, QPointF, QUrl
+    from PySide6.QtGui import QDropEvent
+    from docreg.storage import ROLE_ATTACH, ROLE_SOURCE
+    files = {}
+    for name in ("приказ.docx", "скан.pdf", "второй.pdf", "смета.xlsx"):
+        files[name] = tmp_path / name
+        files[name].write_text(name)
+    dlg = DocDialog(reg, type_id=type_ids["Приказ"])
+    dlg.add_dropped_files([str(files[n]) for n in ("приказ.docx", "скан.pdf", "второй.pdf", "смета.xlsx")])
+    assert dlg.tabs.currentIndex() == 1
+    roles = sorted((r, os.path.basename(p)) for r, p in dlg.pending_add)
+    assert roles == [(ROLE_ATTACH, "второй.pdf"), (ROLE_ATTACH, "смета.xlsx"),
+                     (ROLE_SIGNED, "скан.pdf"), (ROLE_SOURCE, "приказ.docx")]
+    # Брошенный на поле PDF заменяет выбранный файл этой роли.
+    dlg.add_dropped_files([str(files["второй.pdf"])], ROLE_SIGNED)
+    assert [os.path.basename(p) for r, p in dlg.pending_add if r == ROLE_SIGNED] == ["второй.pdf"]
+    # Настоящее событие: папки и не-файлы пропускаются; защищённая карточка файлы не принимает.
+    mime = QMimeData()
+    mime.setUrls([QUrl.fromLocalFile(str(files["смета.xlsx"])), QUrl.fromLocalFile(str(tmp_path)),
+                  QUrl("https://example.org/a.pdf")])
+    ev = QDropEvent(QPointF(5, 5), Qt.CopyAction, mime, Qt.LeftButton, Qt.NoModifier)
+    n = len(dlg.pending_add)
+    dlg.dropEvent(ev)
+    assert len(dlg.pending_add) == n + 1 and dlg.pending_add[-1] == (ROLE_ATTACH, str(files["смета.xlsx"]))
+    dlg.number.setText("П-1")
+    dlg.save()
+    d = reg.documents()[0]
+    assert d.file_of(ROLE_SIGNED)["orig_name"] == "второй.pdf" and d.file_of(ROLE_SOURCE)
+
+    locked = DocDialog(reg, doc_id=d.id)
+    locked.dropEvent(QDropEvent(QPointF(5, 5), Qt.CopyAction, mime, Qt.LeftButton, Qt.NoModifier))
+    assert locked.pending_add == []

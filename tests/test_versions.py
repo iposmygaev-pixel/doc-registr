@@ -4,7 +4,7 @@ import sqlite3
 
 import pytest
 
-from docreg import archive
+from docreg import archive, storage
 from docreg.storage import ROLE_ATTACH, ROLE_SIGNED, ROLE_SOURCE, Registry, RegistryError
 
 from conftest import make_values
@@ -105,5 +105,5 @@ def test_migration_adds_version_columns(tmp_path):
     con.close()
     reg = Registry(data_dir=str(data))
     assert reg._has_column("files", "replaced_at") and reg._has_column("files", "replaced_by")
-    assert reg.con.execute("PRAGMA user_version").fetchone()[0] == 3
+    assert reg.con.execute("PRAGMA user_version").fetchone()[0] == storage.SCHEMA_VERSION
     reg.close()

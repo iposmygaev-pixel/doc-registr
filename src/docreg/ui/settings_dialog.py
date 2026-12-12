@@ -3,12 +3,12 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
     QFileDialog, QFormLayout, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit,
-    QListWidget, QListWidgetItem, QMessageBox, QPushButton, QSpinBox, QTableWidget,
+    QListWidget, QListWidgetItem, QMessageBox, QPlainTextEdit, QPushButton, QSpinBox, QTableWidget,
     QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
 )
 
-from .. import archive
-from ..storage import FIELD_KINDS, RegistryError
+from .. import archive, numbering
+from ..storage import FIELD_KINDS, RegistryError, field_options
 from .common import open_path
 
 
@@ -57,6 +57,7 @@ class SettingsDialog(QDialog):
         h.addWidget(self.types_list)
         v = QVBoxLayout()
         for text, fn in (("Добавить", self.add_type), ("Переименовать", self.rename_type),
+                         ("Шаблон номера…", self.edit_pattern),
                          ("Удалить", self.del_type), ("Выше", lambda: self.move_type(-1)),
                          ("Ниже", lambda: self.move_type(1))):
             b = QPushButton(text)
@@ -143,7 +144,10 @@ class SettingsDialog(QDialog):
     def refresh(self):
         self.types_list.clear()
         for t in self.reg.types():
-            it = QListWidgetItem(f"{t['name']}   ({self.reg.type_doc_count(t['id'])} док.)")
+            text = f"{t['name']}   ({self.reg.type_doc_count(t['id'])} док.)"
+            if t["num_pattern"]:
+                text += f"   номер: {t['num_pattern']}"
+            it = QListWidgetItem(text)
             it.setData(Qt.UserRole, t["id"])
             it.setData(Qt.UserRole + 1, t["name"])
             self.types_list.addItem(it)
@@ -151,7 +155,10 @@ class SettingsDialog(QDialog):
         fields = self.reg.fields(all_types=True)
         self.fields_tbl.setRowCount(len(fields))
         for i, fl in enumerate(fields):
-            vals = (fl["name"], FIELD_KINDS.get(fl["kind"], fl["kind"]),
+            kind = FIELD_KINDS.get(fl["kind"], fl["kind"])
+            if fl["kind"] == "list":
+                kind += ": " + ", ".join(field_options(fl))
+            vals = (fl["name"], kind,
                     tnames.get(fl["type_id"], "все виды") if fl["type_id"] else "все виды")
             for j, v in enumerate(vals):
                 it = QTableWidgetItem(v)
@@ -181,6 +188,15 @@ class SettingsDialog(QDialog):
                 except RegistryError as e:
                     QMessageBox.warning(self, "Вид документа", str(e))
                 self.refresh()
+
+    def edit_pattern(self):
+        tid, name = self._sel_type()
+        if not tid:
+            QMessageBox.information(self, "Шаблон номера", "Выберите вид документа в списке.")
+            return
+        dlg = PatternDialog(self.reg, tid, name, self)
+        if dlg.exec() == QDialog.Accepted:
+            self.refresh()
 
     def del_type(self):
         tid, name = self._sel_type()
@@ -223,17 +239,31 @@ class SettingsDialog(QDialog):
             tcb.addItem(t["name"], t["id"])
         if fl and fl["type_id"]:
             tcb.setCurrentIndex(max(0, tcb.findData(fl["type_id"])))
+        opts = QPlainTextEdit("\n".join(field_options(fl)) if fl else "")
+        opts.setPlaceholderText("по одному варианту в строке")
+        opts.setFixedHeight(110)
+        opts_label = QLabel("Варианты:")
         f.addRow("Название:", name)
         f.addRow("Тип значения:", kind)
+        f.addRow(opts_label, opts)
         f.addRow("Для вида документов:", tcb)
+
+        def sync():
+            is_list = kind.currentData() == "list"
+            opts.setVisible(is_list)
+            opts_label.setVisible(is_list)
+        kind.currentIndexChanged.connect(sync)
+        sync()
+        dlg.name_edit, dlg.kind_cb, dlg.type_cb, dlg.options_edit = name, kind, tcb, opts
         bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         bb.accepted.connect(dlg.accept)
         bb.rejected.connect(dlg.reject)
         f.addRow(bb)
         if dlg.exec() == QDialog.Accepted and name.text().strip():
+            options = opts.toPlainText() if kind.currentData() == "list" else (None if fl else "")
             try:
                 self.reg.save_field(fl["id"] if fl else None, name.text(),
-                                    kind.currentData(), tcb.currentData())
+                                    kind.currentData(), tcb.currentData(), options)
             except RegistryError as e:
                 QMessageBox.warning(self, "Поле", str(e))
             self.refresh()
@@ -300,4 +330,54 @@ class SettingsDialog(QDialog):
         self.reg.set_setting("remind", "1" if self.remind.isChecked() else "0")
         self.reg.set_setting("trash_days", self.trash_days.value())
         self._save_backup_settings()
+        self.accept()
+
+
+class PatternDialog(QDialog):
+    """Шаблон автонумерации для вида документов, с подсказкой и следующим номером."""
+
+    def __init__(self, reg, type_id, type_name, parent=None):
+        super().__init__(parent)
+        self.reg, self.type_id = reg, type_id
+        self.setWindowTitle(f"Шаблон номера: {type_name}")
+        self.resize(560, 0)
+        v = QVBoxLayout(self)
+        f = QFormLayout()
+        v.addLayout(f)
+        self.edit = QLineEdit(reg.type_pattern(type_id))
+        self.edit.setPlaceholderText("пусто — номер вводится вручную")
+        f.addRow("Шаблон:", self.edit)
+        self.preview = QLabel()
+        f.addRow("Следующий номер:", self.preview)
+        help_ = QLabel(
+            "{N} — порядковый номер, {N:3} — с ведущими нулями (001), {ГГГГ} — год, {ГГ} — две цифры года, "
+            "{ММ} — месяц. Примеры: " + ", ".join(numbering.EXAMPLES) + ".\n\n"
+            "Год и месяц берутся из даты подписания. Если в шаблоне есть год, с нового года нумерация "
+            "начинается с 1. Номер подставляется в новый документ, его можно изменить вручную.")
+        help_.setWordWrap(True)
+        help_.setMinimumWidth(520)
+        v.addWidget(help_)
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.accepted.connect(self._accept)
+        bb.rejected.connect(self.reject)
+        v.addWidget(bb)
+        self.edit.textChanged.connect(self._update)
+        self._update()
+
+    def _update(self):
+        text = self.edit.text().strip()
+        err = numbering.check_pattern(text)
+        if not text:
+            self.preview.setText("автонумерация выключена")
+        elif err:
+            self.preview.setText(err)
+        else:
+            self.preview.setText(self.reg.next_number(self.type_id, pattern=text))
+
+    def _accept(self):
+        try:
+            self.reg.set_type_pattern(self.type_id, self.edit.text())
+        except RegistryError as e:
+            QMessageBox.warning(self, "Шаблон номера", str(e))
+            return
         self.accept()

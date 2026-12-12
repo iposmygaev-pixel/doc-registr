@@ -16,7 +16,7 @@ import zipfile
 from dataclasses import dataclass, field
 
 from .formats import format_number, parse_number
-from .storage import MAX_TERM_DAYS
+from .storage import MAX_TERM_DAYS, field_options
 
 SKIP = ""
 CUSTOM_PREFIX = "custom:"
@@ -301,10 +301,17 @@ def to_text(v):
     return str(v).strip()
 
 
-def custom_value(kind, v):
-    """Значение своего поля для хранения и признак, удалось ли привести к типу поля."""
+def custom_value(kind, v, options=()):
+    """Значение своего поля для хранения и признак, удалось ли привести к типу поля.
+
+    Для поля «Список» значение приводится к написанию варианта (без учёта регистра);
+    значение не из списка сохраняется как есть с признаком False."""
     if _empty(v):
         return "", True
+    if kind == "list":
+        text = to_text(v)
+        hit = next((o for o in options if o.casefold() == text.casefold()), None)
+        return (hit, True) if hit else (text, False)
     if kind == "number":
         num = v if isinstance(v, (int, float)) and not isinstance(v, bool) else parse_number(
             str(v).replace("\xa0", ""))
@@ -447,11 +454,15 @@ def prepare(reg, rows, header_row, mapping, default_type_id=None, create_types=T
             f = fields.get(int(t[len(CUSTOM_PREFIX):]))
             if f is None:
                 continue
-            val, good = custom_value(f["kind"], r[i] if i < len(r) else None)
+            val, good = custom_value(f["kind"], r[i] if i < len(r) else None, field_options(f))
             if not good:
-                bad(f"«{f['name']}»: значение «{to_text(r[i])}» записано как текст"
-                    if val else f"«{f['name']}»: непонятное значение «{to_text(r[i])}», поле не заполнено",
-                    False)
+                if f["kind"] == "list":
+                    text = f"«{f['name']}»: значения «{val}» нет в списке вариантов, записано как есть"
+                elif val:
+                    text = f"«{f['name']}»: значение «{to_text(r[i])}» записано как текст"
+                else:
+                    text = f"«{f['name']}»: непонятное значение «{to_text(r[i])}», поле не заполнено"
+                bad(text, False)
             if val:
                 custom[f["id"]] = val
         plan.items.append({"values": values, "custom": custom, "row": row_no})
@@ -494,7 +505,8 @@ def write_template(reg, path):
         ("Срок, дн.", "Число дней, «6 месяцев», «1 год» или «бессрочно». Пусто — бессрочно, "
                       "если не заполнено «Действует до»."),
         (TARGETS["end_date"], "Можно указать вместо срока: срок посчитается от даты подписания."),
-        ("Свои поля", "Числа, даты; для полей «Да/Нет» — «да» или «нет»."),
+        ("Свои поля", "Числа, даты; для полей «Да/Нет» — «да» или «нет»; "
+                      "для полей «Список» — один из вариантов."),
         ("", "Лишние столбцы можно оставить: при загрузке для каждого столбца выбирается поле реестра."),
     ]
     for r, (a, b) in enumerate(notes, start=1):
